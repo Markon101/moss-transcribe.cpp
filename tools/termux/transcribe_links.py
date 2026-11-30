@@ -13,10 +13,13 @@ import tempfile
 from urllib.parse import urlsplit
 import wave
 
+from telemetry import describe
+
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_RATE = 16000
 DEFAULT_CHUNK_SECONDS = 60
 DEFAULT_MAX_NEW = 640
+ENCODER_TUNING = {'MTD_HTP_TILE': 'encoder_tile', 'MTD_HTP_CONV_TILE': 'conv_tile'}
 DECODER_SWITCHES = {
     'MTD_HTP_PACKED_PROJECTIONS': 'packed_projections_requested',
     'MTD_HTP_HOST_ARGMAX': 'host_argmax_requested',
@@ -92,7 +95,7 @@ def chunks(wav, seconds):
             yield name, start / SAMPLE_RATE
 
 
-def transcribe_chunk(wav, command, env):
+def transcribe_chunk(wav, command, env, completed):
     result = wav.with_suffix('.json')
     try:
         rows = json.loads(result.read_text())
@@ -105,8 +108,20 @@ def transcribe_chunk(wav, command, env):
     log_path = wav.with_suffix('.log')
     with temporary.open('w') as output, log_path.open('a') as log:
         with subprocess.Popen([*command, str(wav)], stdin=subprocess.DEVNULL,
-                              stdout=output, stderr=log, env=env) as process:
+                              stdout=output, stderr=subprocess.PIPE, text=True, env=env) as process:
             try:
+                record = None
+                detail = ''
+                for line in process.stderr:
+                    log.write(line)
+                    log.flush()
+                    if line.startswith('Run records: '):
+                        record = Path(line.removeprefix('Run records: ').strip())
+                    elif line.startswith(('Speed:', 'Device averages:', 'Device sample:',
+                                          'NPU profile:', 'NPU profiled active clock:')):
+                        print(line.rstrip(), file=sys.stderr, flush=True)
+                    elif line.strip():
+                        detail = line.strip()
                 code = process.wait()
             except KeyboardInterrupt:
                 if process.poll() is None:
@@ -114,13 +129,18 @@ def transcribe_chunk(wav, command, env):
                     process.wait()
                 raise
     if code:
-        lines = log_path.read_text().splitlines()
-        detail = f' {lines[-1]}' if lines else ''
-        raise ValueError(f'HTP exited with status {code}.{detail} Log: {log_path}')
+        raise ValueError(f'HTP exited with status {code}. {detail} Log: {log_path}')
     rows = json.loads(temporary.read_text())
     if not isinstance(rows, list):
         raise ValueError(f'Invalid transcript for {wav.name}')
     temporary.replace(result)
+    if record:
+        try:
+            status = json.loads((record / 'status.json').read_text())
+            if status.get('audio_s', 0) > 0:
+                completed.append(status)
+        except (OSError, ValueError) as error:
+            print(f'Run summary unavailable: {error}', file=sys.stderr)
     return rows
 
 
@@ -169,9 +189,12 @@ def link_profile(folder, args):
                  'encoder_flash': encoder_flash}
     requested_switches = {name: os.environ[name] == '1'
                           for name in DECODER_SWITCHES if name in os.environ}
+    requested_tiles = {name: os.environ[name] or '0'
+                       for name in ENCODER_TUNING if name in os.environ}
     if profile_path.is_file():
         profile = json.loads(profile_path.read_text())
-        status = first_chunk_status(folder) if 'decoder_switches' not in profile else None
+        has_settings = 'decoder_switches' in profile and 'encoder_tuning' in profile
+        status = None if has_settings else first_chunk_status(folder)
     else:
         status = first_chunk_status(folder)
         profile = {'model': model, 'chunk_seconds': DEFAULT_CHUNK_SECONDS,
@@ -200,6 +223,12 @@ def link_profile(folder, args):
     switches = profile.setdefault('decoder_switches', defaults)
     if any(switches[name] != value for name, value in requested_switches.items()):
         raise ValueError('Resume with the original decoder switches')
+    tile_defaults = {name: (requested_tiles.get(name, '0') if status is None
+                            else status.get(key) or '0')
+                     for name, key in ENCODER_TUNING.items()}
+    tiles = profile.setdefault('encoder_tuning', tile_defaults)
+    if any(tiles.get(name, '0') != value for name, value in requested_tiles.items()):
+        raise ValueError('Resume with the original encoder tiles')
     profile.setdefault('encoder', 'cpu')
     profile.setdefault('encoder_flash', False)
     if profile['model'] != model or any(value is not None and profile[key] != value
@@ -209,7 +238,7 @@ def link_profile(folder, args):
     return profile
 
 
-def process_link(folder, command, args):
+def process_link(folder, command, args, completed):
     profile = link_profile(folder, args)
     command = [*command, '--max-new', str(profile['max_new']), '--encoder', profile['encoder']]
     if profile['encoder_flash']:
@@ -218,6 +247,7 @@ def process_link(folder, command, args):
         command.append('--flash-attn')
     env = os.environ.copy()
     env.update({name: '1' if enabled else '0' for name, enabled in profile['decoder_switches'].items()})
+    env.update(profile['encoder_tuning'])
     wav = folder / 'audio.wav'
     if not wav.is_file():
         saved = [path for path in folder.glob('source.*')
@@ -237,7 +267,7 @@ def process_link(folder, command, args):
     segments = []
     for number, (clip, offset) in enumerate(chunks(wav, profile['chunk_seconds']), 1):
         print(f'  Processing {clip.name} on HTP', file=sys.stderr, flush=True)
-        for segment in transcribe_chunk(clip, command, env):
+        for segment in transcribe_chunk(clip, command, env, completed):
             item = dict(segment)
             item['start'] = round(item['start'] + offset, 3)
             item['end'] = round(item['end'] + offset, 3)
@@ -268,6 +298,10 @@ def main():
     parser.add_argument('--encoder', choices=['cpu', 'htp'], help='Whisper placement')
     parser.add_argument('--encoder-flash-attn', action='store_true', default=None,
                         help='Use fused Whisper attention')
+    parser.add_argument('--allow-background', action='store_true')
+    parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
+    parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
+    parser.add_argument('--min-available-mib', type=int)
     args = parser.parse_args()
     if args.resume:
         if args.urls:
@@ -313,6 +347,15 @@ def main():
                '--model', str(args.model), '--runtime', str(args.runtime),
                '--build', str(args.build), '--device', 'htp', '--format', 'json']
 
+    if args.allow_background:
+        command.append('--allow-background')
+    if args.live_stats:
+        command.append('--live-stats')
+    if args.htp_profile:
+        command.append('--htp-profile')
+    if args.min_available_mib is not None:
+        command.extend(['--min-available-mib', str(args.min_available_mib)])
+    completed = []
     failed = False
     for number, folder in enumerate(folders, 1):
         print(f'Link {number}/{len(folders)}', file=sys.stderr, flush=True)
@@ -322,7 +365,7 @@ def main():
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError as error:
                     raise ValueError('Another transcription is using this link directory') from error
-                process_link(folder, command, args)
+                process_link(folder, command, args, completed)
         except KeyboardInterrupt:
             print(f'Paused. Resume with --resume "{batch}"', file=sys.stderr)
             return 130
@@ -330,6 +373,31 @@ def main():
             print(f'Link {number} paused: {error}. Resume with --resume "{folder}"',
                   file=sys.stderr)
             failed = True
+    if completed:
+        seconds = sum(s['audio_s'] for s in completed)
+        wall = sum(s['wall_s'] for s in completed)
+        print(f'Batch transcription: {seconds:.2f}s audio | {wall:.2f}s child wall | '
+              f'RTF {wall/seconds:.3f} | {seconds/wall:.2f}x', file=sys.stderr)
+        totals, counts, states = {}, {}, set()
+        for status in completed:
+            states.update(status['battery_states'])
+            for key, mean in status['device_means'].items():
+                count = status['device_samples'][key]
+                counts[key] = counts.get(key, 0) + count
+                totals[key] = totals.get(key, 0) + count * mean
+        print('Batch device averages: ' + describe({k: v/counts[k] for k,v in totals.items()}, states),
+              file=sys.stderr)
+        profiles = [status.get('htp_profile', {}) for status in completed]
+        batches = sum(profile.get('batches', 0) for profile in profiles)
+        op_us = sum(profile.get('dsp_op_us', 0) for profile in profiles)
+        if batches:
+            print(f'Batch NPU profile: {batches} batches | {op_us/batches/1000:.2f} ms mean DSP '
+                  f'op time/batch | {op_us/1e6:.2f}s summed DSP op time', file=sys.stderr)
+        clock_us = sum(profile.get('clock_sample_us', 0) for profile in profiles)
+        if clock_us:
+            mhz_us = sum(profile.get('clock_sample_us', 0) * profile.get('active_clock_mhz', 0)
+                         for profile in profiles)
+            print(f'Batch NPU profiled active clock: {mhz_us/clock_us:.0f} MHz', file=sys.stderr)
     return int(failed)
 
 

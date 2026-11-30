@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,6 +54,7 @@ static int cmd_transcribe(int argc, char** argv) {
                      format.c_str());
         return 2;
     }
+    const auto started = std::chrono::steady_clock::now();
     mt::ModelLoader m;
     if (!m.load(gguf)) { std::fprintf(stderr, "load failed\n"); return 1; }
     m.promote_small_f16_to_f32();
@@ -60,7 +62,8 @@ static int cmd_transcribe(int argc, char** argv) {
         max_new = m.config().default_max_new_tokens > 0
                       ? m.config().default_max_new_tokens : 5120;
     }
-    std::string text = mt::transcribe_wav(m, wav, max_new);
+    double audio_seconds = 0;
+    std::string text = mt::transcribe_wav(m, wav, max_new, &audio_seconds);
     if (text.empty()) { std::fprintf(stderr, "transcription failed\n"); return 1; }
 
     if (format == "text") {
@@ -77,6 +80,11 @@ static int cmd_transcribe(int argc, char** argv) {
         std::string out = (format == "srt") ? mt::to_srt(segs)
                                             : mt::to_ass(segs);
         std::fwrite(out.data(), 1, out.size(), stdout);
+    }
+    if (audio_seconds > 0 && !std::getenv("MTD_NO_CLI_SPEED")) {
+        const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        std::fprintf(stderr, "Speed: %.2fs for %.2fs audio | RTF %.3f | %.2fx\n",
+                     wall, audio_seconds, wall / audio_seconds, audio_seconds / wall);
     }
     return 0;
 }

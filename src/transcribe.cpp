@@ -87,13 +87,15 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
     return strip(text);
 }
 
-std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new) {
+std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new,
+                           double* audio_seconds) {
     // 1. Load + resample audio to 16 kHz mono, then run the shared PCM core.
     Audio a;
     if (!load_audio_16k_mono(wav_path, a)) {
         MT_LOGE("transcribe_wav: failed to load %s", wav_path.c_str());
         return {};
     }
+    if (audio_seconds) *audio_seconds = static_cast<double>(a.samples.size()) / a.sample_rate;
     return transcribe_pcm16k(m, a.samples, max_new);
 }
 

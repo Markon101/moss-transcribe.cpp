@@ -1,5 +1,8 @@
 # Working on moss-transcribe.cpp
 
+Start with the [project constitution](CONSTITUTION.md) and
+[documentation index](docs/README.md).
+
 This fork keeps the upstream C++17 and ggml build and adds an opt-in Termux
 Hexagon build for Snapdragon v79. Read [the Termux guide](docs/TERMUX_HTP.md),
 [the backend notes](docs/HTP_BACKEND.md), and

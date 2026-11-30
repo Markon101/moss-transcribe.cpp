@@ -16,7 +16,8 @@ namespace mt {
 // Transcribe a wav file. Loads and resamples the audio to 16 kHz mono, runs the
 // full pipeline, and returns the decoded transcript text (trailing EOS dropped,
 // whitespace stripped). Returns an empty string on error.
-std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new);
+std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new,
+                           double* audio_seconds = nullptr);
 
 // Transcribe already-decoded 16 kHz mono float PCM. Runs the audio front end,
 // prompt/fusion, greedy generation and detokenization -- the shared core behind

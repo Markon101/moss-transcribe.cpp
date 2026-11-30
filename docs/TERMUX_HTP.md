@@ -125,6 +125,13 @@ MTD_TIMING=1 MTD_MEL_THREADS=4 MTD_HTP_PACKED_PROJECTIONS=1 \
 decode steps, token gather, and vocabulary projection with selection.
 Use a warm cache to compare decoder variants on identical embeddings.
 
+## Performance and device summaries
+
+The Termux launchers show RTF, playback-relative speed and device
+averages on stderr. The [performance guide](PERFORMANCE.md) documents
+live telemetry, DSP profiling, background execution, memory admission
+and the experimental encoder tiles.
+
 ## Diagnose a failed run
 
 - Missing HTP0 or HTP registry mismatch fails the explicit NPU request.

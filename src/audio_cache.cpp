@@ -63,7 +63,7 @@ std::string audio_cache_path(const std::vector<float>& pcm, const std::string& m
     // Bump the version when audio arithmetic or the payload format changes.
     std::string key = "moss-audio-v1/" + hex(digest(pcm.data(), pcm.size() * sizeof(float))) +
                       "/" + model + "/" + backend_name();
-    for (const char* env : {"MTD_HTP_ENCODER", "MTD_ENCODER_FLASH_ATTN", "MTD_THREADS",
+    for (const char* env : {"MTD_HTP_ENCODER", "MTD_HTP_TILE", "MTD_HTP_CONV_TILE", "MTD_ENCODER_FLASH_ATTN", "MTD_THREADS",
                             "MTD_MEL_THREADS", "MTD_AUDIO_CACHE_RUNTIME",
                             "GGML_HEXAGON_NHVX", "GGML_HEXAGON_USE_HMX", "GGML_HEXAGON_OPFILTER"}) {
         const char* value = std::getenv(env);

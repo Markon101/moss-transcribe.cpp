@@ -30,14 +30,14 @@ ggml_tensor* req(ModelLoader& m, const std::string& name) {
 // precision for the parity gate.
 // a: kernel ne=[K, IC, OC]; b: input ne=[L, IC] -> result ne=[OL, OC].
 ggml_tensor* conv1d_ph_f32(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b,
-                           int s0, int d0) {
+                           int s0, int d0, long channel_tile = 0) {
     const int p0 = (int)a->ne[0] / 2;
     ggml_tensor* im2col = ggml_im2col(ctx, a, b, s0, 0, p0, 0, d0, 0,
                                       /*is_2D=*/false, GGML_TYPE_F32);  // [N, OL, IC*K]
-    ggml_tensor* result = ggml_mul_mat(
-        ctx,
-        ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]),
-        ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1], a->ne[2]));
+    auto* patches = ggml_reshape_2d(ctx, im2col, im2col->ne[0], im2col->ne[2] * im2col->ne[1]);
+    auto* weights = ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1], a->ne[2]);
+    // Bound the F32 weight working set passed as the second operand.
+    auto* result = mul_mat_tiled_rhs(ctx, patches, weights, channel_tile >= 128 ? channel_tile : 0);
     result = ggml_reshape_3d(ctx, result, im2col->ne[1], a->ne[2], im2col->ne[2]);  // [OL, OC, N]
     return result;
 }
@@ -102,11 +102,15 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     ggml_set_name(mel_in, "mel");
     ggml_set_input(mel_in);
 
+    const bool htp = htp_enabled() && !htp_cpu_encoder();
+    const char* conv_setting = std::getenv("MTD_HTP_CONV_TILE");
+    const long conv_tile = htp && conv_setting ? std::strtol(conv_setting, nullptr, 10) : 0;
+
     // conv stem: conv1 (stride 1) -> +bias -> gelu_erf; conv2 (stride 2) -> +bias -> gelu_erf.
     ggml_tensor* cur = conv1d_ph_f32(ctx, conv1_w_, mel_in, 1, 1);     // [n_frames, d]
     cur = ggml_add(ctx, cur, ggml_reshape_2d(ctx, conv1_b_, 1, d));
     cur = ggml_gelu_erf(ctx, cur);
-    cur = conv1d_ph_f32(ctx, conv2_w_, cur, 2, 1);                     // [1500, d]
+    cur = conv1d_ph_f32(ctx, conv2_w_, cur, 2, 1, conv_tile);                     // [1500, d]
     cur = ggml_add(ctx, cur, ggml_reshape_2d(ctx, conv2_b_, 1, d));
     cur = ggml_gelu_erf(ctx, cur);
 
@@ -118,10 +122,21 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
 
     const float kq_scale = 1.0f / std::sqrt((float)hd);
     const char* setting = std::getenv("MTD_ENCODER_FLASH_ATTN");
-    const bool htp = htp_enabled() && !htp_cpu_encoder();
     const bool host = htp_cpu_encoder() || ggml_backend_is_cpu(backend());
     const bool flash = setting && std::strcmp(setting, "1") == 0 && (htp || host);
     if (flash) MT_LOGI("Whisper: fused attention (%s KV)", htp ? "F16" : "F32");
+
+    // Split independent projection columns. Attention still sees the whole window.
+    const char* tile_setting = std::getenv("MTD_HTP_TILE");
+    const long tile = htp && tile_setting ? std::strtol(tile_setting, nullptr, 10) : 0;
+    const auto project = [&](ggml_tensor* weight, ggml_tensor* bias, ggml_tensor* input) {
+        if (weight->type != GGML_TYPE_Q8_0 || weight->ne[0] % 128 ||
+            weight->ne[1] > 16384 || tile < 256 || tile > 1024 || T <= tile) {
+            return linear(ctx, weight, bias, input);
+        }
+        auto* result = mul_mat_tiled_rhs(ctx, weight, input, tile);
+        return bias ? ggml_add(ctx, result, bias) : result;
+    };
 
     for (int il = 0; il < n_layers_; ++il) {
         const WhisperLayer& L = layers_[il];
@@ -129,9 +144,9 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
         ggml_tensor* res = cur;
         ggml_tensor* x   = layer_norm(ctx, cur, L.attn_ln_w, L.attn_ln_b, 1e-5f);
 
-        ggml_tensor* q = linear(ctx, L.q_w, L.q_b, x);       // [d, T]
-        ggml_tensor* k = linear(ctx, L.k_w, nullptr, x);     // [d, T] (no bias)
-        ggml_tensor* v = linear(ctx, L.v_w, L.v_b, x);       // [d, T]
+        ggml_tensor* q = project(L.q_w, L.q_b, x);       // [d, T]
+        ggml_tensor* k = project(L.k_w, nullptr, x);     // [d, T] (no bias)
+        ggml_tensor* v = project(L.v_w, L.v_b, x);       // [d, T]
 
         // [d,T] -> [hd,H,T] -> [hd,T,H]
         ggml_tensor* Q = ggml_permute(ctx, ggml_reshape_3d(ctx, q, hd, H, T), 0, 2, 1, 3);
@@ -157,14 +172,14 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
         }
         x = ggml_cont_2d(ctx, merged, d, T);                 // [d, T]
 
-        x   = linear(ctx, L.o_w, L.o_b, x);
+        x   = project(L.o_w, L.o_b, x);
         cur = ggml_add(ctx, res, x);
 
         ggml_tensor* res2 = cur;
         x = layer_norm(ctx, cur, L.ffn_ln_w, L.ffn_ln_b, 1e-5f);
-        x = linear(ctx, L.fc1_w, L.fc1_b, x);
+        x = project(L.fc1_w, L.fc1_b, x);
         x = ggml_gelu_erf(ctx, x);
-        x = linear(ctx, L.fc2_w, L.fc2_b, x);
+        x = project(L.fc2_w, L.fc2_b, x);
         cur = ggml_add(ctx, res2, x);
     }
 

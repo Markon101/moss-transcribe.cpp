@@ -45,3 +45,5 @@ mt_add_test(test_embed_lookup)
 mt_add_test(test_transcript_parser)
 mt_add_test(test_subtitle_postprocess)
 mt_add_test(test_subtitle_export)
+
+mt_add_test(test_tiled_matmul)

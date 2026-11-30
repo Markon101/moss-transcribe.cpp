@@ -1,5 +1,13 @@
 # moss-transcribe.cpp
 
+## Project and documentation
+
+This fork pursues faster local transcription with reference-quality text,
+timestamps and speaker labels. Start with the
+[project constitution](CONSTITUTION.md), the [documentation index](docs/README.md)
+and the [performance experiments](docs/PERFORMANCE.md).
+
+
 **Brought to you by the [LocalAI](https://github.com/mudler/LocalAI) team**, the folks behind LocalAI, the open-source AI engine that runs any model (LLMs, vision, voice, image, video) on any hardware, no GPU required.
 
 [![Model on Hugging Face](https://huggingface.co/datasets/huggingface/badges/resolve/main/model-on-hf-md.svg)](https://huggingface.co/mudler/moss-transcribe.cpp-gguf)
@@ -84,8 +92,9 @@ runner with flash attention. Use `--no-flash-attn` for F32-KV HTP.
 Each link gets a folder under `.cache/link-transcripts/` with
 `transcript.txt`, `transcript.json`, audio, and logs. The two transcript
 files are updated after each chunk, and `progress.json` marks completion.
-Keep Termux in the foreground while the HTP runner is active. If the run
-stops, reuse the batch or link directory printed by the launcher:
+Use `--allow-background` to continue if Android moves Termux into a
+background scheduling group. If the run stops, reuse the batch or link
+directory printed by the launcher.
 
 ```sh
 python tools/termux/transcribe_links.py --resume .cache/link-transcripts/batch-EXAMPLE

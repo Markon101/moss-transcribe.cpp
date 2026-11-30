@@ -6,12 +6,16 @@ import hashlib
 import json
 import math
 import os
+import re
 from pathlib import Path
 import signal
 import subprocess
 import sys
 import time
 import wave
+from contextlib import nullcontext
+
+from telemetry import DeviceMonitor, describe
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1024**2
@@ -63,7 +67,8 @@ def runtime_environment(runtime):
     return env
 
 
-def run(command, env, record, minimum, floor, timeout):
+def run(command, env, record, minimum, floor, timeout, duration=0,
+        allow_background=False, live=False, htp_profile=False):
     signals = signal.SIGINT, signal.SIGTERM
     received_signal = None
 
@@ -74,10 +79,16 @@ def run(command, env, record, minimum, floor, timeout):
     previous = {signum: signal.signal(signum, remember) for signum in signals}
     start = time.monotonic()
     stop_reason = None
+    monitor = DeviceMonitor()
+    next_sample = 0
     proc = None
+    profile_path = record / 'htp-profile.log'
+    if htp_profile:
+        env['GGML_HEXAGON_PROFILE'] = '1'
+    profile_output = profile_path.open('w') if htp_profile else nullcontext()
     try:
-        with (record / 'memory.jsonl').open('w', buffering=1) as log:
-            proc = subprocess.Popen(command, env=env, start_new_session=True)
+        with (record / 'memory.jsonl').open('w', buffering=1) as log, profile_output as profile:
+            proc = subprocess.Popen(command, env=env, stderr=profile, start_new_session=True)
             while proc.poll() is None:
                 elapsed = time.monotonic() - start
                 sample = memory()
@@ -92,12 +103,18 @@ def run(command, env, record, minimum, floor, timeout):
                         pass
                     else:
                         break
+                if elapsed >= next_sample:
+                    hardware = monitor.sample(proc.pid, sample)
+                    sample.update(hardware)
+                    next_sample = elapsed + 2
+                    if live:
+                        print('Device sample: ' + describe(hardware['metrics'], [str(hardware['battery'].get('status', 'charging state unavailable'))]), file=sys.stderr)
                 log.write(json.dumps(sample) + '\n')
                 if received_signal:
                     stop_reason = signal.Signals(received_signal).name
                 elif elapsed >= timeout:
                     stop_reason = 'timeout'
-                elif not sample['foreground']:
+                elif not allow_background and not sample['foreground']:
                     stop_reason = 'lost foreground'
                 elif sample['MemAvailable'] < floor:
                     stop_reason = 'memory floor'
@@ -125,7 +142,41 @@ def run(command, env, record, minimum, floor, timeout):
                       'child_exit': code,
                       'stop_reason': stop_reason, 'wall_s': time.monotonic() - start,
                       'admission_mib': minimum}
+            if htp_profile:
+                batches, total_us, clock_cycles, clock_us = 0, 0, 0, 0
+                with profile_path.open() as profile:
+                    for line in profile:
+                        match = re.search(r'profile-batch .*htp-ops-usec (\d+)', line)
+                        if match:
+                            batches += 1
+                            total_us += int(match[1])
+                        op = re.search(r'profile-op .*usec (\d+) cycles (\d+)', line)
+                        if op and int(op[1]) > 0 and int(op[2]) > 0:
+                            clock_us += int(op[1])
+                            clock_cycles += int(op[2])
+                if batches:
+                    status['htp_profile'] = {'batches': batches, 'dsp_op_us': total_us}
+                    print(f'NPU profile: {batches} batches | {total_us/batches/1000:.2f} ms mean DSP '
+                          f'op time/batch | {total_us/1e6:.2f}s summed DSP op time', file=sys.stderr)
+                if clock_us:
+                    average = clock_cycles / clock_us
+                    status.setdefault('htp_profile', {}).update(active_clock_mhz=average, clock_sample_us=clock_us)
+                    print(f'NPU profiled active clock: {average:.0f} MHz', file=sys.stderr)
+                print(f'HTP profile log: {profile_path}', file=sys.stderr)
+            averages = monitor.summary()
+            status.update(device_samples={k: v[1] for k,v in monitor.totals.items()}, device_means=averages, device_peaks=monitor.peaks,
+                          battery_states=sorted(monitor.states), allow_background=allow_background,
+                          hvx_workers=env.get('GGML_HEXAGON_NHVX'), opbatch=env.get('GGML_HEXAGON_OPBATCH'),
+                          htp_vmem_mib=env.get('GGML_HEXAGON_VMEM'),
+                          cpu_threads=env.get('MTD_THREADS'), mel_threads=env.get('MTD_MEL_THREADS'),
+                          encoder_tile=env.get('MTD_HTP_TILE'), conv_tile=env.get('MTD_HTP_CONV_TILE'))
+            if duration > 0 and code == 0 and not stop_reason:
+                wall = status['wall_s']
+                status.update(audio_s=duration, rtf=wall/duration, speed_x=duration/wall)
+                print(f"Speed: {wall:.2f}s for {duration:.2f}s audio | RTF {wall/duration:.3f} | {duration/wall:.2f}x", file=sys.stderr)
+            print('Device averages: ' + describe(averages, monitor.states), file=sys.stderr)
             (record / 'status.json').write_text(json.dumps(status, indent=2) + '\n')
+        monitor.close()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     if received_signal:
@@ -154,7 +205,13 @@ def main():
     parser.add_argument('--format', choices=['text', 'json', 'srt', 'ass'], default='text')
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--no-placement', action='store_true', help='Disable graph logging for timing comparisons')
+    parser.add_argument('--allow-background', action='store_true', help='Continue across Android scheduling groups')
+    parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
+    parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
+    parser.add_argument('--min-available-mib', type=int, help='Override the estimated launch headroom')
     args = parser.parse_args()
+    if args.min_available_mib is not None and args.min_available_mib < 1:
+        parser.error('--min-available-mib must be positive')
     if args.flash_attn and args.device != 'htp':
         parser.error('--flash-attn requires the HTP device')
     if not 1 <= args.max_new <= 8192 or not math.isfinite(args.timeout) or args.timeout <= 0:
@@ -162,7 +219,7 @@ def main():
 
     env = runtime_environment(args.runtime.resolve())
     env.update(MTD_DEVICE='cpu' if args.device == 'cpu' else 'HTP0',
-               MTD_HTP_ENCODER=args.encoder)
+               MTD_HTP_ENCODER=args.encoder, MTD_NO_CLI_SPEED='1')
     if args.flash_attn:
         env.update(MTD_HTP_FLASH_ATTN='1', MTD_FLASH_ATTN='1')
     if args.encoder_flash_attn:
@@ -183,14 +240,17 @@ def main():
         except (OSError, wave.Error, EOFError):
             parser.error('Supply a readable PCM WAV')
         positions = math.ceil(duration * 12.5) + 101 + args.max_new + 16
-        kv_mib = positions * 28 * 2 * 128 * 8 * 4 / MIB
+        kv_bytes = 2 if args.device == 'htp' and env.get('MTD_HTP_FLASH_ATTN') == '1' else 4
+        kv_mib = positions * 28 * 2 * 128 * 8 * kv_bytes / MIB
         minimum = max(2560, args.model.stat().st_size / MIB + kv_mib + 1536)
         floor = 768
         command = [str((args.build / 'moss-transcribe').resolve()), 'transcribe',
                    str(args.model.resolve()), str(args.audio.resolve()),
                    '--max-new', str(args.max_new), '--format', args.format]
-    if not foreground():
+    if not args.allow_background and not foreground():
         raise SystemExit('Put Termux in the foreground before starting MOSS')
+    if args.min_available_mib is not None:
+        minimum = max(floor, args.min_available_mib)
     available = memory()['MemAvailable']
     if available < minimum:
         raise SystemExit(f'Need {minimum:.0f} MiB available, have {available:.0f} MiB')
@@ -203,7 +263,8 @@ def main():
     else:
         env['MTD_PLACEMENT_TRACE'] = str(record / 'placement.jsonl')
     print(f'Run records: {record}', file=sys.stderr)
-    return run(command, env, record, minimum, floor, args.timeout)
+    return run(command, env, record, minimum, floor, args.timeout,
+               0 if args.probe else duration, args.allow_background, args.live_stats, args.htp_profile)
 
 
 if __name__ == '__main__':

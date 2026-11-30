@@ -10,6 +10,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -52,6 +53,21 @@ inline struct ggml_tensor* linear(struct ggml_context* ctx, struct ggml_tensor* 
     struct ggml_tensor* y = ggml_mul_mat(ctx, W, x);
     if (b) y = ggml_add(ctx, y, b);
     return y;
+}
+// Multiply two 2D tensors by splitting independent rows of the right operand.
+// The result joins the corresponding output columns along ggml axis 1.
+inline ggml_tensor* mul_mat_tiled_rhs(ggml_context* ctx, ggml_tensor* lhs,
+                                     ggml_tensor* rhs, int64_t tile) {
+    if (tile <= 0 || rhs->ne[1] <= tile) return ggml_mul_mat(ctx, lhs, rhs);
+
+    ggml_tensor* result = nullptr;
+    for (int64_t first = 0; first < rhs->ne[1]; first += tile) {
+        auto* slice = ggml_view_2d(ctx, rhs, rhs->ne[0], std::min(tile, rhs->ne[1] - first),
+                                   rhs->nb[1], first * rhs->nb[1]);
+        auto* part = ggml_mul_mat(ctx, lhs, slice);
+        result = result ? ggml_concat(ctx, result, part, 1) : part;
+    }
+    return result;
 }
 // LayerNorm with weight+bias over ne[0]. eps typically 1e-5.
 inline struct ggml_tensor* layer_norm(struct ggml_context* ctx, struct ggml_tensor* x,

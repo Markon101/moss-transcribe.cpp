@@ -1,0 +1,22 @@
+# Developer and operator documentation
+
+| Task | Where to start |
+| --- | --- |
+| Choose quality and performance goals | [Project constitution](../CONSTITUTION.md) |
+| Install, transcribe and resume link batches | [Termux and Snapdragon guide](TERMUX_HTP.md) and the [main README](../README.md) |
+| Find source and validation conventions | [Agent and contributor guide](../AGENTS.md) |
+| Follow tensor placement, encoder fusion, decoder packing and cache ownership | [HTP backend implementation](HTP_BACKEND.md) |
+| Find the latest performance experiments, device telemetry and Snapdragon references | [Performance experiments](PERFORMANCE.md) |
+| Review transcript parity, benchmark brackets and controls | [Device validation](HTP_VALIDATION.md) |
+| Convert or inspect checkpoints | [Model conversion](conversion.md) |
+
+## Where to implement changes
+
+- `src/whisper_encoder.cpp` and `src/audio_encoder.cpp` handle encoder
+  shapes, tiling and audio embedding generation.
+- `src/qwen3_decoder.cpp`, `src/model_loader.cpp` and `src/backend.cpp`
+  handle decoding, weight residency and graph dispatch.
+- `tools/termux/run.py` and `tools/termux/telemetry.py` record execution
+  conditions. `tools/termux/transcribe_links.py` runs resumable link batches.
+- `docs/superpowers/` contains the original port design and implementation
+  plans. Use the guides above for the current fork.
