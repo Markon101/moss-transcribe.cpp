@@ -6,6 +6,8 @@
 
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -33,6 +35,13 @@ bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
     hp_.rope_base    = c.text_rope_theta;  // 1e6
     hp_.rms_eps      = c.text_rms_eps;     // 1e-6
     hp_.use_rope     = true;
+    const char* flash = std::getenv("MTD_HTP_FLASH_ATTN");
+    hp_.use_flash_attn = htp_enabled() && flash && std::strcmp(flash, "1") == 0;
+    if (hp_.use_flash_attn && !backend_supports_flash_attn()) {
+        MT_LOGE("Qwen3Decoder: requested HTP flash attention is unavailable");
+        return false;
+    }
+    const auto kv_type = hp_.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
 
     if (hp_.hidden <= 0 || hp_.n_layers <= 0 || hp_.n_heads <= 0 ||
         hp_.n_kv_heads <= 0 || hp_.head_dim <= 0 || max_seq_ <= 0) {
@@ -62,9 +71,9 @@ bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
     k_cache_.assign(L, nullptr);
     v_cache_.assign(L, nullptr);
     for (int l = 0; l < L; ++l) {
-        k_cache_[l] = ggml_new_tensor_4d(kv_ctx_.get(), GGML_TYPE_F32,
+        k_cache_[l] = ggml_new_tensor_4d(kv_ctx_.get(), kv_type,
                                          hp_.head_dim, hp_.n_kv_heads, max_seq_, 1);
-        v_cache_[l] = ggml_new_tensor_4d(kv_ctx_.get(), GGML_TYPE_F32,
+        v_cache_[l] = ggml_new_tensor_4d(kv_ctx_.get(), kv_type,
                                          hp_.head_dim, hp_.n_kv_heads, max_seq_, 1);
     }
     kv_buffer_ = allocate_ctx_tensors(kv_ctx_.get());
@@ -103,7 +112,8 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
     // cached key is causally valid, so mask=null (no bias).
     struct ggml_tensor* mask = nullptr;
     if (T > 1) {
-        mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, kv, T);  // ne0=key, ne1=query
+        const auto type = hp_.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        mask = ggml_new_tensor_2d(ctx, type, kv, T);  // ne0=key, ne1=query
         ggml_set_input(mask);
     }
 
@@ -135,7 +145,13 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
             for (int i = 0; i < T; ++i)
                 for (int j = 0; j < kv; ++j)
                     mvec[(size_t)i * kv + j] = (j <= past + i) ? 0.0f : ninf;
-            ggml_backend_tensor_set(mask, mvec.data(), 0, mvec.size() * sizeof(float));
+            if (hp_.use_flash_attn) {
+                std::vector<ggml_fp16_t> half(mvec.size());
+                ggml_fp32_to_fp16_row(mvec.data(), half.data(), mvec.size());
+                ggml_backend_tensor_set(mask, half.data(), 0, half.size() * sizeof(ggml_fp16_t));
+            } else {
+                ggml_backend_tensor_set(mask, mvec.data(), 0, mvec.size() * sizeof(float));
+            }
         }
     };
 
@@ -182,7 +198,8 @@ std::vector<float> Qwen3Decoder::logits_from_hidden(const std::vector<float>& hi
     auto set_inputs = [&]() {
         ggml_backend_tensor_set(hin, hidden_row.data(), 0, (size_t)H * sizeof(float));
     };
-    if (!compute_graph_with_inputs(gf, set_inputs)) return out;
+    const auto target = htp_enabled() ? GraphTarget::Host : GraphTarget::Primary;
+    if (!compute_graph_with_inputs(gf, set_inputs, target)) return out;
 
     read_tensor_f32(logits, &out);
     return out;

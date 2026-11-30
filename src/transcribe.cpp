@@ -9,6 +9,8 @@
 #include "common.hpp"
 
 #include <string>
+#include <chrono>
+#include <cstdlib>
 #include <vector>
 
 namespace mt {
@@ -24,6 +26,8 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
                               int max_new) {
     const Config& c = m.config();
     const int hidden = c.text_hidden;
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
 
     // 2. Audio front end -> audio_embeds [hidden x n_tokens].
     AudioEncoder aenc(m);
@@ -33,6 +37,8 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
         MT_LOGE("transcribe_pcm16k: audio encoding failed");
         return {};
     }
+
+    const auto encoded = Clock::now();
 
     // 3. Tokenizer + input_ids (prompt with time-marker-interleaved audio span).
     Tokenizer tok;
@@ -50,9 +56,19 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
     const int seq = (int)input_ids.size();
     Qwen3Decoder dec;
     if (!dec.load(m, seq + max_new + 16)) { MT_LOGE("transcribe_pcm16k: decoder load failed"); return {}; }
+    const auto prepared = Clock::now();
     std::vector<int32_t> new_ids =
         greedy_generate(dec, m, fused, seq, max_new, c.eos_token_id);
     if (new_ids.empty()) { MT_LOGE("transcribe_pcm16k: no tokens generated"); return {}; }
+
+    if (std::getenv("MTD_TIMING")) {
+        const auto ms = [](Clock::duration d) {
+            return std::chrono::duration<double, std::milli>(d).count();
+        };
+        MT_LOGI("time: audio=%.1f ms prompt=%.1f ms generate=%.1f ms prompt_tokens=%d output_tokens=%zu",
+                ms(encoded - started), ms(prepared - encoded), ms(Clock::now() - prepared),
+                seq, new_ids.size());
+    }
 
     // 6. Decode (skips special tokens, dropping the trailing EOS) + strip.
     std::string text = tok.decode(new_ids);

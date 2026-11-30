@@ -27,7 +27,15 @@ if(MT_SHARED)
   set(CMAKE_POSITION_INDEPENDENT_CODE ON CACHE BOOL "" FORCE)
 endif()
 
-add_subdirectory(third_party/ggml)
+set(MT_GGML_RUNTIME_DIR "" CACHE PATH "Optional matched Termux Hexagon ggml runtime")
+if(MT_GGML_RUNTIME_DIR)
+  if(MT_SHARED OR MT_GGML_CUDA OR MT_GGML_METAL OR MT_GGML_VULKAN OR MT_GGML_HIP)
+    message(FATAL_ERROR "The external Termux runtime is a separate build configuration")
+  endif()
+  include(cmake/termux-ggml.cmake)
+else()
+  add_subdirectory(third_party/ggml)
+endif()
 
 set(MT_SRC
   src/common.cpp
@@ -62,6 +70,12 @@ if(MT_BUILD_CLI)
   add_executable(moss-transcribe-cli src/cli.cpp)
   set_target_properties(moss-transcribe-cli PROPERTIES OUTPUT_NAME moss-transcribe)
   target_link_libraries(moss-transcribe-cli PRIVATE moss-transcribe)
+endif()
+
+if(MT_GGML_RUNTIME_DIR)
+  add_executable(moss-npu-probe tools/termux/probe.cpp)
+  target_include_directories(moss-npu-probe PRIVATE src)
+  target_link_libraries(moss-npu-probe PRIVATE moss-transcribe)
 endif()
 
 if(MT_BUILD_TESTS)

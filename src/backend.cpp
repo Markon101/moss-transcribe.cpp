@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <cstdio>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -24,6 +25,18 @@ ggml_backend_t  g_backend  = nullptr;
 ggml_gallocr_t  g_gallocr  = nullptr;
 std::string     g_name;
 std::once_flag  g_once;
+ggml_backend_t g_cpu = nullptr;
+ggml_gallocr_t g_host_gallocr = nullptr;
+ggml_backend_sched_t g_sched = nullptr;
+bool g_require_htp = false;
+unsigned long g_graph_index = 0;
+
+void cpu_threads(ggml_backend_t b) {
+    int nt = 4;
+    if (const char* e = std::getenv("MTD_THREADS")) nt = std::atoi(e);
+    if (nt < 1) nt = 4;
+    ggml_backend_cpu_set_n_threads(b, nt);
+}
 
 std::string lower(const std::string& s) {
     std::string r = s;
@@ -64,16 +77,25 @@ ggml_backend_t init_named(const std::string& name_lower) {
 }
 
 void init() {
-    // Load any backend shared libraries (libggml-cuda.so etc.) that ggml
-    // ships with. No-op for backends compiled in directly (CPU).
-    ggml_backend_load_all();
-
     const char* env = std::getenv("MTD_DEVICE");
     std::string want = env ? lower(env) : "";
+    g_require_htp = want == "npu" || want == "hexagon" || want.rfind("htp", 0) == 0;
+    if (want == "npu" || want == "hexagon") want = "htp0";
+    const char* encoder = std::getenv("MTD_HTP_ENCODER");
+    if (g_require_htp && encoder && std::strcmp(encoder, "cpu") && std::strcmp(encoder, "htp")) {
+        MT_LOGE("backend: MTD_HTP_ENCODER must be cpu or htp");
+        g_name = "none";
+        return;
+    }
+
+    // The CPU backend is already linked. Avoid opening accelerator sessions
+    // for explicit CPU runs, while preserving discovery as a fallback.
+    if (want == "cpu") g_backend = ggml_backend_cpu_init();
+    if (!g_backend) ggml_backend_load_all();
 
     // 1. Honor MTD_DEVICE verbatim if it matches a registered
     // device.
-    if (!want.empty()) {
+    if (!g_backend && !want.empty()) {
         if (want == "cpu") {
             g_backend = ggml_backend_dev_init(
                 ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU), nullptr);
@@ -85,6 +107,11 @@ void init() {
                     ggml_backend_dev_t dev = ggml_backend_dev_by_type(t);
                     if (dev) g_backend = ggml_backend_dev_init(dev, nullptr);
                 }
+            }
+            if (!g_backend && g_require_htp) {
+                MT_LOGE("backend: requested HTP device %s unavailable; refusing CPU fallback", env);
+                g_name = "none";
+                return;
             }
             if (!g_backend) {
                 MT_LOGW("backend: MTD_DEVICE=%s requested but no "
@@ -124,6 +151,26 @@ void init() {
             ggml_backend_cpu_set_n_threads(g_backend, nt);
             MT_LOGI("CPU threads: %d", nt);
         }
+        if (g_require_htp) {
+            ggml_backend_dev_t dev = ggml_backend_get_device(g_backend);
+            ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+            // This fork advertises HTP as GPU-class; identify its actual
+            // registry rather than interpreting that generic device class.
+            if (!reg || std::strcmp(ggml_backend_reg_name(reg), "HTP") != 0) {
+                MT_LOGE("backend: requested device does not belong to the HTP backend");
+                g_backend = nullptr;
+                g_name = "none";
+                return;
+            }
+            g_cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+            if (!g_cpu) { g_backend = nullptr; g_name = "none"; return; }
+            cpu_threads(g_cpu);
+            g_host_gallocr = ggml_gallocr_new(ggml_backend_get_default_buffer_type(g_cpu));
+            ggml_backend_t backends[] = {g_backend, g_cpu};
+            g_sched = ggml_backend_sched_new(backends, nullptr, 2, 32768, false, false);
+            MT_LOGI("backend: %s with explicit CPU support for unsupported operations", g_name.c_str());
+            return;
+        }
         // Allocator for graph intermediates. ggml_gallocr_new takes a
         // single buffer type; we use the backend's default.
         ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(g_backend);
@@ -133,6 +180,60 @@ void init() {
         MT_LOGE("backend: failed to initialize any backend");
         g_name = "none";
     }
+}
+
+// All tensors and outputs remain valid until the next call resets the
+// scheduler. The caller must download graph outputs before that next call.
+bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inputs) {
+    ggml_backend_sched_reset(g_sched);
+    const int nn = ggml_graph_n_nodes(graph);
+    for (int i = 0; i < nn; ++i) {
+        ggml_tensor* node = ggml_graph_node(graph, i);
+        // Views share their source's buffer. Let the scheduler inherit the
+        // source backend so it inserts copies for cross-backend consumers.
+        if (node->view_src == nullptr && ggml_backend_supports_op(g_backend, node))
+            ggml_backend_sched_set_tensor_backend(g_sched, node, g_backend);
+    }
+    if (!ggml_backend_sched_alloc_graph(g_sched, graph)) {
+        MT_LOGE("backend: HTP/CPU scheduler allocation failed");
+        return false;
+    }
+    int htp = 0, cpu = 0, htp_mm = 0, cpu_mm = 0, htp_flash = 0, cpu_flash = 0;
+    for (int i = 0; i < nn; ++i) {
+        ggml_tensor* node = ggml_graph_node(graph, i);
+        if (node->op == GGML_OP_NONE || node->op == GGML_OP_VIEW ||
+            node->op == GGML_OP_RESHAPE || node->op == GGML_OP_PERMUTE ||
+            node->op == GGML_OP_TRANSPOSE) continue;
+        const bool on_htp = ggml_backend_sched_get_tensor_backend(g_sched, node) == g_backend;
+        (on_htp ? htp : cpu)++;
+        if (node->op == GGML_OP_MUL_MAT) (on_htp ? htp_mm : cpu_mm)++;
+        if (node->op == GGML_OP_FLASH_ATTN_EXT) (on_htp ? htp_flash : cpu_flash)++;
+    }
+    if (cpu_flash > 0) {
+        MT_LOGE("backend: requested flash attention was assigned to CPU");
+        return false;
+    }
+    if (htp_mm + cpu_mm > 0 && htp_mm == 0) {
+        MT_LOGE("backend: graph has matrix products but none assigned to HTP; refusing CPU-only execution");
+        return false;
+    }
+    if (set_inputs) set_inputs();
+    const auto status = ggml_backend_sched_graph_compute(g_sched, graph);
+    ggml_backend_sched_synchronize(g_sched);
+    if (const char* path = std::getenv("MTD_PLACEMENT_TRACE")) {
+        FILE* fp = std::fopen(path, "a");
+        if (!fp) { MT_LOGE("backend: cannot write placement trace"); return false; }
+        std::fprintf(fp,
+            "{\"graph\":%lu,\"primary\":\"%s\",\"htp_ops\":%d,\"cpu_ops\":%d,"
+            "\"htp_matmuls\":%d,\"cpu_matmuls\":%d,\"htp_flash\":%d,\"cpu_flash\":%d,"
+            "\"splits\":%d,\"status\":%d}\n",
+            ++g_graph_index, g_name.c_str(), htp, cpu, htp_mm, cpu_mm, htp_flash, cpu_flash,
+            ggml_backend_sched_get_n_splits(g_sched), (int)status);
+        const bool wrote = !std::ferror(fp);
+        const int closed = std::fclose(fp);
+        if (!wrote || closed != 0) return false;
+    }
+    return status == GGML_STATUS_SUCCESS;
 }
 
 }  // namespace
@@ -147,9 +248,20 @@ const char* backend_name() {
     return g_name.c_str();
 }
 
+bool htp_enabled() {
+    return backend() && g_require_htp;
+}
+
+bool htp_cpu_encoder() {
+    const char* encoder = std::getenv("MTD_HTP_ENCODER");
+    return htp_enabled() && encoder && std::strcmp(encoder, "cpu") == 0;
+}
+
 bool compute_graph(ggml_cgraph* graph) {
     ggml_backend_t b = backend();
-    if (!b || !graph || !g_gallocr) return false;
+    if (!b || !graph) return false;
+    if (g_sched) return scheduled_compute(graph, {});
+    if (!g_gallocr) return false;
     if (!ggml_gallocr_alloc_graph(g_gallocr, graph)) {
         MT_LOGE("backend: gallocr_alloc_graph failed");
         return false;
@@ -158,11 +270,16 @@ bool compute_graph(ggml_cgraph* graph) {
 }
 
 bool compute_graph_with_inputs(ggml_cgraph* graph,
-                               const std::function<void()>& set_inputs) {
+                               const std::function<void()>& set_inputs, GraphTarget target) {
     ggml_backend_t b = backend();
-    if (!b || !graph || !g_gallocr) return false;
+    if (!b || !graph) return false;
+    const bool host = target == GraphTarget::Host && g_sched;
+    if (g_sched && !host) return scheduled_compute(graph, set_inputs);
+    if (host) b = g_cpu;
+    const auto allocator = host ? g_host_gallocr : g_gallocr;
+    if (!allocator) return false;
     // Allocate first: input + intermediate tensors get their backend buffers.
-    if (!ggml_gallocr_alloc_graph(g_gallocr, graph)) {
+    if (!ggml_gallocr_alloc_graph(allocator, graph)) {
         MT_LOGE("backend: gallocr_alloc_graph failed");
         return false;
     }
@@ -203,8 +320,9 @@ bool backend_supports_flash_attn() {
         ggml_context* ctx = ggml_init(ip);
         const int hd = 128, n_h = 8, n_kv = 2, seq = 16;
         ggml_tensor* q    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, seq, n_h,  1);
-        ggml_tensor* k    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, seq, n_kv, 1);
-        ggml_tensor* v    = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hd, seq, n_kv, 1);
+        const auto kv_type = g_require_htp ? GGML_TYPE_F16 : GGML_TYPE_F32;
+        ggml_tensor* k    = ggml_new_tensor_4d(ctx, kv_type, hd, seq, n_kv, 1);
+        ggml_tensor* v    = ggml_new_tensor_4d(ctx, kv_type, hd, seq, n_kv, 1);
         ggml_tensor* mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, seq, seq);
         ggml_tensor* op   = ggml_flash_attn_ext(ctx, q, k, v, mask,
                                                 1.0f / 11.31f, 0.0f, 0.0f);

@@ -1,6 +1,7 @@
 #include "model_loader.hpp"
 #include "backend.hpp"
 #include "common.hpp"
+#include "ggml-cpu.h"
 
 #include <cstdio>
 #include <cstring>
@@ -8,12 +9,41 @@
 
 namespace mt {
 
+namespace {
+
+ggml_backend_buffer_t allocate_host_weights(const std::vector<ggml_tensor*>& weights) {
+    const auto type = ggml_backend_cpu_buffer_type();
+    const size_t alignment = ggml_backend_buft_get_alignment(type);
+    const auto aligned_size = [=](const ggml_tensor* t) {
+        const size_t bytes = ggml_backend_buft_get_alloc_size(type, t);
+        return ((bytes + alignment - 1) / alignment) * alignment;
+    };
+    size_t size = 0;
+    for (const auto* t : weights) size += aligned_size(t);
+    auto buffer = ggml_backend_buft_alloc_buffer(type, size);
+    if (!buffer) return nullptr;
+    auto* data = static_cast<unsigned char*>(ggml_backend_buffer_get_base(buffer));
+    for (auto* t : weights) {
+        if (ggml_backend_tensor_alloc(buffer, t, data) != GGML_STATUS_SUCCESS) {
+            ggml_backend_buffer_free(buffer);
+            return nullptr;
+        }
+        data += aligned_size(t);
+    }
+    ggml_backend_buffer_set_usage(buffer, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    return buffer;
+}
+
+}  // namespace
+
 ModelLoader::ModelLoader() = default;
 
 ModelLoader::~ModelLoader() {
+    if (host_promote_buffer_) ggml_backend_buffer_free(host_promote_buffer_);
     if (promote_buffer_) ggml_backend_buffer_free(promote_buffer_);
     if (promote_ctx_)    ggml_free(promote_ctx_);
     if (backend_buffer_) ggml_backend_buffer_free(backend_buffer_);
+    if (host_buffer_)    ggml_backend_buffer_free(host_buffer_);
     if (gguf_)           gguf_free(gguf_);
     if (ctx_)            ggml_free(ctx_);
 }
@@ -52,7 +82,45 @@ bool ModelLoader::load(const std::string& path) {
         tensor_by_name_.emplace(name, t);
     }
 
-    // Allocate every tensor in ctx_ on the active backend's buffer. After
+    // Reject the other MOSS GGUF schemas before allocating or copying weights.
+    read_config();
+    if (n > 0) {
+        if (cfg_.arch != "moss_transcribe_diarize" ||
+            gguf_find_key(gguf_, "mtd.text.hidden") < 0 ||
+            gguf_find_key(gguf_, "mtd.audio.d_model") < 0 ||
+            gguf_find_key(gguf_, "tokenizer.tokens") < 0 ||
+            !tensor("mel_filters") || !tensor("token_embd.weight") ||
+            !tensor("enc.conv1.w") || !tensor("qwen3.blk.0.attn_q.weight")) {
+            MT_LOGE("ModelLoader: incompatible GGUF schema; need moss-transcribe.cpp mtd.* weights");
+            return false;
+        }
+        if (!mt::backend()) {
+            MT_LOGE("ModelLoader: requested backend unavailable");
+            return false;
+        }
+    }
+
+    // Keep the tied token table in its original layout for CPU gathers and
+    // logits. Optionally keep Whisper weights on the same host buffer.
+    if (n > 0 && htp_enabled()) {
+        std::vector<ggml_tensor*> host_weights{tensor("token_embd.weight")};
+        if (htp_cpu_encoder()) {
+            for (const auto& name : tensor_names_) {
+                if (name.compare(0, 4, "enc.") == 0 || name == "mel_filters") {
+                    host_weights.push_back(tensor(name));
+                }
+            }
+        }
+        host_buffer_ = allocate_host_weights(host_weights);
+        if (!host_buffer_) {
+            MT_LOGE("ModelLoader: host weight allocation failed");
+            return false;
+        }
+        MT_LOGI("ModelLoader: %zu host tensors, Whisper=%s", host_weights.size(),
+                htp_cpu_encoder() ? "CPU" : "HTP scheduled");
+    }
+
+    // Allocate all remaining tensors in the active backend's buffer. After
     // this each ggml_tensor's `data` pointer references backend memory
     // (host pages on CPU; device VRAM on GPU). Reads/writes have to go
     // through ggml_backend_tensor_{set,get}. Tensor-less ggufs (e.g. the
@@ -65,26 +133,22 @@ bool ModelLoader::load(const std::string& path) {
         }
     }
 
-    // Parse the mtd.* metadata block (independent of tensor data).
-    read_config();
-
     if (n == 0) {
         MT_LOGI("loaded %s: %lld tensors, %lld kv (no tensor data)",
                     path.c_str(), 0LL, static_cast<long long>(gguf_get_n_kv(gguf_)));
         return true;
     }
 
-    // Stream the on-disk tensor bytes into the backend buffer. We open
-    // the file ourselves (gguf has the byte offsets but doesn't expose a
-    // streaming reader) and read each tensor in turn into a small CPU
-    // staging buffer, then upload via ggml_backend_tensor_set. The
-    // staging buffer is sized to the largest tensor we encounter.
+    // Stream tensor bytes from disk. CPU-owned tensors have native storage
+    // and can be read directly. Accelerator tensors use a staging buffer
+    // so their backend can upload or repack the bytes.
     FILE* fp = std::fopen(path.c_str(), "rb");
     if (!fp) {
         MT_LOGE("ModelLoader: fopen %s failed", path.c_str());
         return false;
     }
     const size_t data_off = gguf_get_data_offset(gguf_);
+    const bool cpu_backend = ggml_backend_is_cpu(mt::backend());
     std::vector<uint8_t> stage;
     for (int64_t i = 0; i < n; ++i) {
         const char* name = gguf_get_tensor_name(gguf_, i);
@@ -94,14 +158,16 @@ bool ModelLoader::load(const std::string& path) {
         const size_t off = data_off + gguf_get_tensor_offset(gguf_, i);
         const size_t sz  = gguf_get_tensor_size(gguf_, i);
         if (sz == 0) continue;
-        if (stage.size() < sz) stage.resize(sz);
+        const bool direct = cpu_backend || t->buffer == host_buffer_;
+        if (!direct && stage.size() < sz) stage.resize(sz);
+        void* destination = direct ? t->data : stage.data();
         if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0
-         || std::fread(stage.data(), 1, sz, fp) != sz) {
+         || std::fread(destination, 1, sz, fp) != sz) {
             MT_LOGE("ModelLoader: read failed for tensor %s", name);
             std::fclose(fp);
             return false;
         }
-        ggml_backend_tensor_set(t, stage.data(), 0, sz);
+        if (!direct) ggml_backend_tensor_set(t, stage.data(), 0, sz);
     }
     std::fclose(fp);
 
@@ -174,7 +240,7 @@ struct ggml_tensor* ModelLoader::tensor(const std::string& name) const {
 }
 
 void ModelLoader::promote_small_f16_to_f32(size_t max_elems) {
-    if (!ctx_) return;
+    if (!ctx_ || promote_ctx_) return;
     // Identify f16 tensors small enough to be worth promoting (norm
     // scales, biases, gammas, tiny embeddings — anything ggml's CPU
     // element-wise ops won't auto-cast).
@@ -206,6 +272,7 @@ void ModelLoader::promote_small_f16_to_f32(size_t max_elems) {
     struct PromotionEntry { struct ggml_tensor* nt; std::string key; };
     std::vector<PromotionEntry> pending;
     pending.reserve(to_promote);
+    std::vector<ggml_tensor*> host_promotions;
     size_t f32_bytes = 0;
     for (const auto& kv : tensor_by_name_) {
         struct ggml_tensor* t = kv.second;
@@ -217,12 +284,22 @@ void ModelLoader::promote_small_f16_to_f32(size_t max_elems) {
         if (!nt) continue;
         ggml_set_name(nt, kv.first.c_str());
         pending.push_back({nt, kv.first});
+        if (host_buffer_ && t->buffer == host_buffer_) host_promotions.push_back(nt);
         f32_bytes += n * sizeof(float);
     }
-    promote_buffer_ = ggml_backend_alloc_ctx_tensors(promote_ctx_, mt::backend());
-    if (!promote_buffer_) {
-        MT_LOGE("promote: backend_alloc_ctx_tensors failed");
-        return;
+    if (!host_promotions.empty()) {
+        host_promote_buffer_ = allocate_host_weights(host_promotions);
+        if (!host_promote_buffer_) {
+            MT_LOGE("promote: host weight allocation failed");
+            return;
+        }
+    }
+    if (host_promotions.size() != pending.size()) {
+        promote_buffer_ = ggml_backend_alloc_ctx_tensors(promote_ctx_, mt::backend());
+        if (!promote_buffer_) {
+            MT_LOGE("promote: backend_alloc_ctx_tensors failed");
+            return;
+        }
     }
 
     // Convert each f16 source to f32 via a CPU staging buffer (read from

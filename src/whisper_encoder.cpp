@@ -158,7 +158,7 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
 
     const bool ok = compute_graph_with_inputs(gf, [&]() {
         ggml_backend_tensor_set(mel_in, mel.data(), 0, mel.size() * sizeof(float));
-    });
+    }, htp_cpu_encoder() ? GraphTarget::Host : GraphTarget::Primary);
     if (!ok) {
         MT_LOGE("whisper_encoder: graph compute failed");
         out.clear();

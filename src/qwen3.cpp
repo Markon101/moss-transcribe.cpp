@@ -134,14 +134,19 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
 
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
-    struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
-    ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
-    struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, /*max_bias=*/0.0f);
+    struct ggml_tensor* o;
+    if (hp.use_flash_attn) {
+        // flash_attn_ext already returns [head_dim, heads, tokens, batch].
+        o = ggml_flash_attn_ext(ctx, q_p, k_p, v_p, mask, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+    } else {
+        struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
+        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+        struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, 0.0f);
+        struct ggml_tensor* v_t = maybe_cont(ctx, ggml_transpose(ctx, v_p));
+        o = ggml_permute(ctx, ggml_mul_mat(ctx, v_t, attn), 0, 2, 1, 3);
+    }
 
-    struct ggml_tensor* v_t = maybe_cont(ctx, ggml_transpose(ctx, v_p));  // [seq_kv, hd, n_kv, b]
-    struct ggml_tensor* o   = ggml_mul_mat(ctx, v_t, attn);
-
-    o = ggml_permute(ctx, o, 0, 2, 1, 3);
     o = ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);
     if (n_batch > 1) o = ggml_reshape_3d(ctx, o, n_h * hd, n_tokens, n_batch);
 

@@ -4,7 +4,7 @@
 #include "model_loader.hpp"
 #include <string>
 namespace mt {
-struct Qwen3Hparams { int hidden=0,n_heads=0,n_kv_heads=0,head_dim=0,intermediate=0,n_layers=0,text_vocab=0; float rope_base=1e6f, rms_eps=1e-6f; bool use_rope = true; };
+struct Qwen3Hparams { int hidden=0,n_heads=0,n_kv_heads=0,head_dim=0,intermediate=0,n_layers=0,text_vocab=0; float rope_base=1e6f, rms_eps=1e-6f; bool use_rope = true; bool use_flash_attn = false; };
 struct Qwen3Layer {
     struct ggml_tensor *attn_norm=nullptr,*attn_q=nullptr,*attn_k=nullptr,*attn_v=nullptr,*attn_o=nullptr,
                        *q_norm=nullptr,*k_norm=nullptr,*ffn_norm=nullptr,*ffn_gate=nullptr,*ffn_up=nullptr,*ffn_down=nullptr;

@@ -10,7 +10,8 @@
 //
 // Selection order at runtime:
 //   1. The backend named by MTD_DEVICE env var (case-insensitive),
-//      one of: cuda, metal, vulkan, hipblas, cpu.
+//      one of: cuda, metal, vulkan, hipblas, cpu, or an HTP device such
+//      as HTP0. An explicit HTP request fails if the device is unavailable.
 //   2. The first GPU-class backend ggml_backend_dev_count reports.
 //   3. CPU.
 //
@@ -28,23 +29,25 @@
 
 namespace mt {
 
-// Returns the singleton backend. Initializes on first call. Never null —
-// CPU is the always-available fallback. Lifetime is the process; freed
-// at exit.
+// Returns the process-wide backend, or null if an explicit HTP request failed.
 ggml_backend_t backend();
 
 // Human-readable name of the active backend (e.g. "CUDA", "CPU").
 const char* backend_name();
 
+// The HTP scheduler uses CPU for unsupported operations and the tied token
+// table. Whisper can also run entirely on CPU with MTD_HTP_ENCODER=cpu.
+bool htp_enabled();
+bool htp_cpu_encoder();
+enum class GraphTarget { Primary, Host };
+
 // Compute a graph on the active backend. Allocates intermediate tensors
 // on the backend's buffer using a lazily-created `ggml_gallocr_t`, then
 // dispatches the compute. Returns true on success.
 //
-// All graph leaf tensors (inputs + weights) must already live on a
-// buffer compatible with the backend (typically allocated via
-// allocate_ctx_tensors). For now, weights are CPU-resident and the
-// compute ctx is allocated on the active backend; ops that need GPU
-// data perform implicit transfers, which is fine for v1 correctness.
+// HTP graphs use a scheduler with CPU fallback. Other graphs need
+// weights compatible with the selected backend, usually allocated via
+// allocate_ctx_tensors.
 bool compute_graph(ggml_cgraph* graph);
 
 // Compute a graph that was built in a `no_alloc=true` context and whose leaf
@@ -64,7 +67,8 @@ bool compute_graph(ggml_cgraph* graph);
 // keeps a distinct buffer for them (rather than recycling their memory as a
 // reusable intermediate). Returns true on success.
 bool compute_graph_with_inputs(ggml_cgraph* graph,
-                               const std::function<void()>& set_inputs);
+                               const std::function<void()>& set_inputs,
+                               GraphTarget target = GraphTarget::Primary);
 
 // Allocate all tensors in `ctx` on a buffer compatible with the active
 // backend. Use after building a no_alloc ggml_context: allocate, then

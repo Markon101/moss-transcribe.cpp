@@ -1,0 +1,96 @@
+# Termux on Snapdragon Hexagon v79
+
+This build links the same ggml/FastRPC runtime used by the
+[Qwen3-TTS NPU-Max fork](https://github.com/Markon101/qwen3-tts.cpp/tree/npu-max-icl-fix).
+The default Termux profile runs Whisper and the tied vocabulary table on
+CPU. The audio adaptor and eligible decoder operations run on HTP0.
+Use `--encoder htp` to exercise the experimental Whisper scheduler.
+Add `--flash-attn` to use fused HTP decoder attention and F16 KV.
+That mode was faster in initial decoder tests. The default uses F32 KV.
+
+## Build
+
+Use Termux with Python 3.11+, Git, Clang, CMake, and Ninja. Put the
+Qwen3-TTS repository at a path of your choice and build the NPU-Max
+runtime there using its [v79 build notes](https://github.com/Markon101/qwen3-tts.cpp/blob/npu-max-icl-fix/docs/NPU_V79.md).
+The initial MOSS validation used Qwen3-TTS commit `941d301` and ggml
+`717597a2aa208a78b773a146544f4d28825ff08b`.
+
+Build from the root of this MOSS checkout.
+
+```sh
+python tools/termux/snapshot.py /path/to/qwen3-tts.cpp
+cmake -S . -B build -G Ninja -DMT_GGML_RUNTIME_DIR="$PWD/.cache/npu-runtime" -DMT_BUILD_TESTS=ON
+cmake --build build --parallel 1
+```
+
+The snapshot copies ggml headers, shared libraries, versioned library
+links, and the DSP skeleton. It records their hashes. Use `--build` on
+`snapshot.py` if the ggml build is outside Qwen's `.cache/npu-max/build`.
+Use `--runtime` and `--build` on `run.py` for alternative directories.
+The standalone upstream build still uses the `third_party/ggml` submodule.
+For a clean upstream build, clone recursively and omit `MT_GGML_RUNTIME_DIR`.
+
+## Checkpoint and audio
+
+The validated model is the [port-specific Q8_0 GGUF release](https://huggingface.co/mudler/moss-transcribe.cpp-gguf/tree/54e4bbd17da3f84adf1c1bcf7791b9b9266f741e).
+Put `moss-transcribe-q8_0.gguf` in `models/`, or pass `--model /path/file.gguf`.
+Verify its SHA-256 before diagnosing hardware issues.
+
+```text
+ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c
+```
+
+The loader expects `moss_transcribe_diarize`, `mtd.*` metadata,
+`tokenizer.tokens`, and the port's encoder and decoder tensor names.
+A GGUF with architecture `moss` and metadata `stt.moss.*` uses a
+different schema. HTP coverage was validated with the Q8_0 release.
+
+Use FFmpeg to convert other formats to PCM WAV.
+
+```sh
+ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le input.wav
+```
+
+## Run
+
+Keep Termux on screen during each run. The launcher hashes the runtime
+and records available memory, swap, foreground status, process RSS,
+and allowed CPUs. It stops and reaps its own process on memory pressure,
+loss of foreground, timeout, SIGINT, or SIGTERM.
+
+```sh
+python tools/termux/run.py --check
+python tools/termux/run.py --probe
+python tools/termux/run.py tests/fixtures/short.wav --device cpu --max-new 128 --format json
+python tools/termux/run.py tests/fixtures/short.wav --max-new 128 --format json
+python tools/termux/run.py tests/fixtures/short.wav --encoder htp --max-new 128 --format json
+python tools/termux/run.py tests/fixtures/long.wav --flash-attn --max-new 384 --format json
+```
+
+The defaults are four CPU threads, four HVX workers, 256 generated
+tokens and a 180-second time limit. Use `MTD_THREADS`,
+`GGML_HEXAGON_NHVX`, `--max-new`, and `--timeout` as needed. A low
+token cap can intentionally truncate the transcript. The admission
+guard accounts for checkpoint size, predicted F32 KV, work buffers,
+and a memory reserve. It is an estimate for this phone class.
+
+Transcripts go to stdout and logs to stderr. The stderr header names
+the run directory under `.cache/runs/`, with process status, memory and
+placement JSONL. Set `MTD_TIMING=1` to log audio, prompt, and generation
+stage timings. Use `--no-placement` for timing comparisons and run a
+separate placement-enabled control. See [validation](HTP_VALIDATION.md).
+
+## Diagnose a failed run
+
+- Missing HTP0 or HTP registry mismatch fails the explicit NPU request.
+  Check DSP architecture, runtime paths, manifest hashes, and whether
+  the handset's FastRPC driver loads.
+- A timeout before any logged placement can happen before a graph
+  finishes. `GGML_HEXAGON_VERBOSE=1` shows operation and buffer dispatch
+  in the matching backend. Keep verbose runs out of timing summaries.
+- A graph with matrix products assigned entirely to CPU is rejected in
+  HTP mode. CPU-only vocabulary and optional Whisper graphs use
+  deliberate CPU execution and have no HTP placement rows.
+- Long clips grow the F32 KV and attention footprint. The currently
+  validated scope is recorded in [validation](HTP_VALIDATION.md).

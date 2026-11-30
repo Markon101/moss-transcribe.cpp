@@ -76,7 +76,8 @@ bool embed_rows_f32(struct ggml_tensor* tok, const int32_t* ids,
     // GPU backends support GET_ROWS only for a subset of src types (ggml's
     // CUDA backend aborts on K-quants), so ask first and dequantize the rows
     // on the host when the op can't run on the active backend.
-    if (!ggml_backend_supports_op(backend(), rows)) {
+    const bool host = htp_enabled();
+    if (!host && !ggml_backend_supports_op(backend(), rows)) {
         static std::once_flag warn_once;
         std::call_once(warn_once, [&] {
             MT_LOGW("embed lookup: %s GET_ROWS unsupported on %s backend, "
@@ -91,7 +92,7 @@ bool embed_rows_f32(struct ggml_tensor* tok, const int32_t* ids,
 
     const bool ok = compute_graph_with_inputs(gf, [&]() {
         ggml_backend_tensor_set(idt, ids, 0, (size_t)n_ids * sizeof(int32_t));
-    });
+    }, host ? GraphTarget::Host : GraphTarget::Primary);
     if (!ok) return false;
     return read_tensor_f32(rows, out);
 }
@@ -221,11 +222,11 @@ std::vector<int32_t> greedy_generate(Qwen3Decoder& dec, ModelLoader& m,
         if ((int)ids.size() >= max_new) break;
 
         std::vector<float> emb = embed_token(m, t, H);
-        if (emb.empty()) { MT_LOGE("greedy_generate: embed failed @%d", t); break; }
+        if (emb.empty()) { MT_LOGE("greedy_generate: embed failed @%d", t); return {}; }
         std::vector<float> h1 = dec.decode_one(emb);
-        if ((int)h1.size() < H) { MT_LOGE("greedy_generate: decode_one failed"); break; }
+        if ((int)h1.size() < H) { MT_LOGE("greedy_generate: decode_one failed"); return {}; }
         logits = dec.logits_from_hidden(h1);
-        if (logits.empty()) { MT_LOGE("greedy_generate: logits failed"); break; }
+        if (logits.empty()) { MT_LOGE("greedy_generate: logits failed"); return {}; }
     }
     return ids;
 }

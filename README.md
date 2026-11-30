@@ -61,6 +61,12 @@ Full methodology and the reproducible harness are in [`benchmarks/BENCHMARK.md`]
 
 ---
 
+## Snapdragon NPU on Termux
+
+The optional v79 build runs MOSS with a CPU Whisper encoder and a
+Hexagon-assisted Qwen decoder. See the [build and run guide](docs/TERMUX_HTP.md),
+[backend design](docs/HTP_BACKEND.md), and [validation record](docs/HTP_VALIDATION.md).
+
 ## Build
 
 Clone with submodules (ggml is vendored at `third_party/ggml`):

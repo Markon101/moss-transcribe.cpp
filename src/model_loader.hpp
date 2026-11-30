@@ -74,6 +74,8 @@ private:
     struct ggml_context*      ctx_            = nullptr;  // tensor metadata
     struct ggml_context*      promote_ctx_    = nullptr;  // f32 promoted tensors
     ggml_backend_buffer_t     backend_buffer_ = nullptr;  // owns the actual weight data
+    ggml_backend_buffer_t     host_buffer_    = nullptr;  // owns host-resident HTP weights
+    ggml_backend_buffer_t     host_promote_buffer_ = nullptr;
     ggml_backend_buffer_t     promote_buffer_ = nullptr;  // owns promoted weight data
     std::vector<std::string>  tensor_names_;
     std::unordered_map<std::string, struct ggml_tensor*> tensor_by_name_;
