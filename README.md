@@ -67,6 +67,26 @@ The optional v79 build runs MOSS with a CPU Whisper encoder and a
 Hexagon-assisted Qwen decoder. See the [build and run guide](docs/TERMUX_HTP.md),
 [backend design](docs/HTP_BACKEND.md), and [validation record](docs/HTP_VALIDATION.md).
 
+### Transcribe links on Termux
+
+With the Termux build, checkpoint, `yt-dlp`, and FFmpeg ready, run:
+
+```sh
+python tools/termux/transcribe_links.py
+```
+
+Paste one HTTP(S) URL per line, then press Enter on a blank line. You can
+also give URLs as quoted command-line arguments. Use `--model` if your GGUF
+lives outside `models/`, or `--output-dir` to choose where the batch is saved.
+The launcher downloads only an audio stream and uses the monitored HTP
+runner with flash attention. Use `--no-flash-attn` for F32-KV HTP.
+
+Each link gets a folder under `.cache/link-transcripts/` with
+`transcript.txt`, `transcript.json`, audio, and logs. Audio longer than
+50 seconds is transcribed in chunks with timestamps relative to the full
+recording. For split audio, labels such as `C002-S01` identify speakers within
+a chunk. `--chunk-seconds` and `--max-new` set the chunk length and token cap.
+
 ## Build
 
 Clone with submodules (ggml is vendored at `third_party/ggml`):
