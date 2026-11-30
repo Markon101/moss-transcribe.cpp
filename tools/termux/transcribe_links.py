@@ -17,6 +17,12 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_RATE = 16000
 DEFAULT_CHUNK_SECONDS = 60
 DEFAULT_MAX_NEW = 640
+DECODER_SWITCHES = {
+    'MTD_HTP_PACKED_PROJECTIONS': 'packed_projections_requested',
+    'MTD_HTP_HOST_ARGMAX': 'host_argmax_requested',
+    'MTD_HTP_HOST_GATHER': 'host_gather_requested',
+    'MTD_HTP_FUSED_SWIGLU': 'fused_swiglu_requested',
+}
 
 
 def read_urls():
@@ -86,7 +92,7 @@ def chunks(wav, seconds):
             yield name, start / SAMPLE_RATE
 
 
-def transcribe_chunk(wav, command):
+def transcribe_chunk(wav, command, env):
     result = wav.with_suffix('.json')
     try:
         rows = json.loads(result.read_text())
@@ -99,7 +105,7 @@ def transcribe_chunk(wav, command):
     log_path = wav.with_suffix('.log')
     with temporary.open('w') as output, log_path.open('a') as log:
         with subprocess.Popen([*command, str(wav)], stdin=subprocess.DEVNULL,
-                              stdout=output, stderr=log) as process:
+                              stdout=output, stderr=log, env=env) as process:
             try:
                 code = process.wait()
             except KeyboardInterrupt:
@@ -138,14 +144,36 @@ def write_transcripts(folder, segments):
     replace_text(folder / 'transcript.txt', '\n'.join(text) + '\n')
 
 
+def first_chunk_status(folder):
+    logs = sorted(folder.glob('chunk-*.log'))
+    if (folder / 'audio.log').is_file():
+        logs.insert(0, folder / 'audio.log')
+    if not logs:
+        return None
+    for line in reversed(logs[0].read_text().splitlines()):
+        if line.startswith('Run records: '):
+            status_path = Path(line.removeprefix('Run records: ')) / 'status.json'
+            if status_path.is_file():
+                return json.loads(status_path.read_text())
+    return {}
+
+
 def link_profile(folder, args):
     profile_path = folder / 'settings.json'
     model = str(args.model.resolve())
+    encoder_flash = args.encoder_flash_attn
+    if encoder_flash is None and 'MTD_ENCODER_FLASH_ATTN' in os.environ:
+        encoder_flash = os.environ['MTD_ENCODER_FLASH_ATTN'] == '1'
     requested = {'chunk_seconds': args.chunk_seconds, 'max_new': args.max_new,
-                 'no_flash_attn': args.no_flash_attn}
+                 'no_flash_attn': args.no_flash_attn, 'encoder': args.encoder,
+                 'encoder_flash': encoder_flash}
+    requested_switches = {name: os.environ[name] == '1'
+                          for name in DECODER_SWITCHES if name in os.environ}
     if profile_path.is_file():
         profile = json.loads(profile_path.read_text())
+        status = first_chunk_status(folder) if 'decoder_switches' not in profile else None
     else:
+        status = first_chunk_status(folder)
         profile = {'model': model, 'chunk_seconds': DEFAULT_CHUNK_SECONDS,
                    'max_new': DEFAULT_MAX_NEW, 'no_flash_attn': False}
         # Batches from the first release predate settings.json. Recover their
@@ -154,36 +182,42 @@ def link_profile(folder, args):
         if first.is_file():
             with wave.open(str(first), 'rb') as wav:
                 profile['chunk_seconds'] = wav.getnframes() // wav.getframerate()
-        logs = sorted(folder.glob('chunk-*.log'))
-        if (folder / 'audio.log').is_file():
-            logs.insert(0, folder / 'audio.log')
-        if logs:
+        if status is not None:
             profile['max_new'] = 512
-            for line in logs[0].read_text().splitlines():
-                if line.startswith('Run records: '):
-                    status_path = Path(line.removeprefix('Run records: ')) / 'status.json'
-                    if status_path.is_file():
-                        status = json.loads(status_path.read_text())
-                        command = status['command']
-                        profile['model'] = command[2]
-                        profile['max_new'] = int(command[command.index('--max-new') + 1])
-                        profile['no_flash_attn'] = not status.get('flash_requested', True)
-                    break
+            if status:
+                command = status['command']
+                profile['model'] = command[2]
+                profile['max_new'] = int(command[command.index('--max-new') + 1])
+                profile['no_flash_attn'] = not status.get('flash_requested', True)
+                profile['encoder'] = status.get('encoder', 'cpu')
+                profile['encoder_flash'] = status.get('encoder_flash_requested', False)
         else:
             profile.update({key: value for key, value in requested.items() if value is not None})
 
+    defaults = {name: (requested_switches.get(name, False) if status is None
+                       else status.get(key, False))
+                for name, key in DECODER_SWITCHES.items()}
+    switches = profile.setdefault('decoder_switches', defaults)
+    if any(switches[name] != value for name, value in requested_switches.items()):
+        raise ValueError('Resume with the original decoder switches')
+    profile.setdefault('encoder', 'cpu')
+    profile.setdefault('encoder_flash', False)
     if profile['model'] != model or any(value is not None and profile[key] != value
                                           for key, value in requested.items()):
-        raise ValueError('Resume with the original model, chunk length, token cap and flash setting')
+        raise ValueError('Resume with the original model, chunk length, token cap and attention settings')
     replace_text(profile_path, json.dumps(profile, indent=2) + '\n')
     return profile
 
 
 def process_link(folder, command, args):
     profile = link_profile(folder, args)
-    command = [*command, '--max-new', str(profile['max_new'])]
+    command = [*command, '--max-new', str(profile['max_new']), '--encoder', profile['encoder']]
+    if profile['encoder_flash']:
+        command.append('--encoder-flash-attn')
     if not profile['no_flash_attn']:
         command.append('--flash-attn')
+    env = os.environ.copy()
+    env.update({name: '1' if enabled else '0' for name, enabled in profile['decoder_switches'].items()})
     wav = folder / 'audio.wav'
     if not wav.is_file():
         saved = [path for path in folder.glob('source.*')
@@ -203,7 +237,7 @@ def process_link(folder, command, args):
     segments = []
     for number, (clip, offset) in enumerate(chunks(wav, profile['chunk_seconds']), 1):
         print(f'  Processing {clip.name} on HTP', file=sys.stderr, flush=True)
-        for segment in transcribe_chunk(clip, command):
+        for segment in transcribe_chunk(clip, command, env):
             item = dict(segment)
             item['start'] = round(item['start'] + offset, 3)
             item['end'] = round(item['end'] + offset, 3)
@@ -231,6 +265,9 @@ def main():
     parser.add_argument('--chunk-seconds', type=int, choices=range(1, 61), metavar='1..60')
     parser.add_argument('--max-new', type=int, choices=range(1, 8193), metavar='1..8192')
     parser.add_argument('--no-flash-attn', action='store_true', default=None, help='Use the F32-KV HTP decoder')
+    parser.add_argument('--encoder', choices=['cpu', 'htp'], help='Whisper placement')
+    parser.add_argument('--encoder-flash-attn', action='store_true', default=None,
+                        help='Use fused Whisper attention')
     args = parser.parse_args()
     if args.resume:
         if args.urls:

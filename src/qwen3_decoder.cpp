@@ -35,6 +35,10 @@ bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
     hp_.rope_base    = c.text_rope_theta;  // 1e6
     hp_.rms_eps      = c.text_rms_eps;     // 1e-6
     hp_.use_rope     = true;
+    const char* swiglu = std::getenv("MTD_HTP_FUSED_SWIGLU");
+    hp_.use_fused_swiglu = htp_enabled() && swiglu && std::strcmp(swiglu, "1") == 0;
+    const char* argmax = std::getenv("MTD_HTP_HOST_ARGMAX");
+    host_argmax_ = htp_enabled() && argmax && std::strcmp(argmax, "1") == 0;
     const char* flash = std::getenv("MTD_HTP_FLASH_ATTN");
     hp_.use_flash_attn = htp_enabled() && flash && std::strcmp(flash, "1") == 0;
     if (hp_.use_flash_attn && !backend_supports_flash_attn()) {
@@ -92,7 +96,7 @@ void Qwen3Decoder::reset() {
 }
 
 bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
-                       std::vector<float>* out_hidden) {
+                       std::vector<float>* out_hidden, bool last_only) {
     const int L    = hp_.n_layers;
     const int H    = hp_.hidden;
     const int past = past_len_;
@@ -126,7 +130,11 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
         h = lo.y;
     }
 
-    // Final RMSNorm on ALL positions -> [H, T].
+    // Every position populated KV above. Greedy prefill only needs the
+    // final position's normalized hidden state for the vocabulary head.
+    if (last_only && T > 1) {
+        h = ggml_view_2d(ctx, h, H, 1, h->nb[1], static_cast<size_t>(T - 1) * h->nb[1]);
+    }
     struct ggml_tensor* y = ggml_mul(ctx, ggml_rms_norm(ctx, h, hp_.rms_eps), output_norm_);
     ggml_set_output(y);
     ggml_build_forward_expand(gf, y);
@@ -158,9 +166,7 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
     if (!compute_graph_with_inputs(gf, set_inputs)) return false;
 
     past_len_ = kv;
-    out_hidden->resize((size_t)H * T);
-    ggml_backend_tensor_get(y, out_hidden->data(), 0, (size_t)H * T * sizeof(float));
-    return true;
+    return read_tensor_f32(y, out_hidden);
 }
 
 bool Qwen3Decoder::prefill(const std::vector<float>& embeds, int S,
@@ -169,16 +175,49 @@ bool Qwen3Decoder::prefill(const std::vector<float>& embeds, int S,
     return run(embeds, S, all_hidden);
 }
 
+bool Qwen3Decoder::prefill_last(const std::vector<float>& embeds, int S,
+                               std::vector<float>* last_hidden) {
+    reset();
+    return run(embeds, S, last_hidden, true);
+}
+
 std::vector<float> Qwen3Decoder::decode_one(const std::vector<float>& embed) {
     std::vector<float> hidden;
     if (!run(embed, 1, &hidden)) hidden.clear();
     return hidden;
 }
 
+namespace {
+
+int32_t first_max(const float* values, int64_t count) {
+    int32_t best = 0;
+    for (int64_t i = 1; i < count; ++i) {
+        if (values[i] > values[best]) best = static_cast<int32_t>(i);
+    }
+    return best;
+}
+
+}  // namespace
+
 std::vector<float> Qwen3Decoder::logits_from_hidden(const std::vector<float>& hidden_row) {
     std::vector<float> out;
+    project_logits(hidden_row, &out, nullptr);
+    return out;
+}
+
+int32_t Qwen3Decoder::greedy_token_from_hidden(const std::vector<float>& hidden_row) {
+    if (host_argmax_) {
+        int32_t selected = -1;
+        return project_logits(hidden_row, nullptr, &selected) ? selected : -1;
+    }
+    const auto logits = logits_from_hidden(hidden_row);
+    return logits.empty() ? -1 : first_max(logits.data(), logits.size());
+}
+
+bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vector<float>* all,
+                                 int32_t* selected) {
     const int H = hp_.hidden;
-    if ((int)hidden_row.size() < H || !token_embd_) return out;
+    if ((int)hidden_row.size() < H || !token_embd_) return false;
 
     // token_embd_ ne=[hidden, vocab]; mul_mat with [hidden,1] -> [vocab,1].
     size_t buf_sz = ggml_tensor_overhead() * 8 + ggml_graph_overhead() + (1u << 16);
@@ -199,10 +238,13 @@ std::vector<float> Qwen3Decoder::logits_from_hidden(const std::vector<float>& hi
         ggml_backend_tensor_set(hin, hidden_row.data(), 0, (size_t)H * sizeof(float));
     };
     const auto target = htp_enabled() ? GraphTarget::Host : GraphTarget::Primary;
-    if (!compute_graph_with_inputs(gf, set_inputs, target)) return out;
-
-    read_tensor_f32(logits, &out);
-    return out;
+    if (!compute_graph_with_inputs(gf, set_inputs, target)) return false;
+    if (selected) {
+        if (!ggml_backend_buffer_is_host(logits->buffer)) return false;
+        *selected = first_max(static_cast<const float*>(logits->data), ggml_nelements(logits));
+        return true;
+    }
+    return read_tensor_f32(logits, all);
 }
 
 }  // namespace mt

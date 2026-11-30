@@ -5,9 +5,12 @@
 #include "ggml_extend.hpp"
 
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -114,6 +117,11 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     cur = ggml_add(ctx, cur, pos_embd_);              // enc.pos_embd ne=[d, T]
 
     const float kq_scale = 1.0f / std::sqrt((float)hd);
+    const char* setting = std::getenv("MTD_ENCODER_FLASH_ATTN");
+    const bool htp = htp_enabled() && !htp_cpu_encoder();
+    const bool host = htp_cpu_encoder() || ggml_backend_is_cpu(backend());
+    const bool flash = setting && std::strcmp(setting, "1") == 0 && (htp || host);
+    if (flash) MT_LOGI("Whisper: fused attention (%s KV)", htp ? "F16" : "F32");
 
     for (int il = 0; il < n_layers_; ++il) {
         const WhisperLayer& L = layers_[il];
@@ -129,15 +137,24 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
         ggml_tensor* Q = ggml_permute(ctx, ggml_reshape_3d(ctx, q, hd, H, T), 0, 2, 1, 3);
         ggml_tensor* K = ggml_permute(ctx, ggml_reshape_3d(ctx, k, hd, H, T), 0, 2, 1, 3);
 
-        ggml_tensor* scores = ggml_mul_mat(ctx, K, Q);       // [T, T, H]
-        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
-        // no causal mask (bidirectional encoder); scale = 1/sqrt(head_dim).
-        ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, nullptr, kq_scale, 0.0f);
-
-        // V: [hd,H,T] -> [T,hd,H]
-        ggml_tensor* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v, hd, H, T), 1, 2, 0, 3));
-        ggml_tensor* KQV = ggml_mul_mat(ctx, V, attn);       // [hd, T, H]
-        ggml_tensor* merged = ggml_permute(ctx, KQV, 0, 2, 1, 3);  // [hd, H, T]
+        ggml_tensor* merged;
+        if (flash) {
+            auto* V = ggml_permute(ctx, ggml_reshape_3d(ctx, v, hd, H, T), 0, 2, 1, 3);
+            if (htp) {
+                K = ggml_cast(ctx, K, GGML_TYPE_F16);
+                V = ggml_cast(ctx, V, GGML_TYPE_F16);
+            }
+            // No mask. Flash output is already [head_dim, heads, tokens].
+            merged = ggml_flash_attn_ext(ctx, Q, K, V, nullptr, kq_scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(merged, GGML_PREC_F32);
+        } else {
+            auto* scores = ggml_mul_mat(ctx, K, Q);  // [T, T, H]
+            ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+            auto* attn = ggml_soft_max_ext(ctx, scores, nullptr, kq_scale, 0.0f);
+            auto* V = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, v, hd, H, T), 1, 2, 0, 3));
+            auto* KQV = ggml_mul_mat(ctx, V, attn);
+            merged = ggml_permute(ctx, KQV, 0, 2, 1, 3);
+        }
         x = ggml_cont_2d(ctx, merged, d, T);                 // [d, T]
 
         x   = linear(ctx, L.o_w, L.o_b, x);

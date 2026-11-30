@@ -36,15 +36,19 @@ bool qwen3_load_layer(const ModelLoader& m, const std::string& prefix, int i, Qw
     };
     bool ok = true;
     ok &= get("attn_norm.weight",   &out->attn_norm);
-    ok &= get("attn_q.weight",      &out->attn_q);
-    ok &= get("attn_k.weight",      &out->attn_k);
-    ok &= get("attn_v.weight",      &out->attn_v);
+    if (!get("attn_qkv.weight", &out->attn_qkv)) {
+        ok &= get("attn_q.weight", &out->attn_q);
+        ok &= get("attn_k.weight", &out->attn_k);
+        ok &= get("attn_v.weight", &out->attn_v);
+    }
     ok &= get("attn_o.weight",      &out->attn_o);
     ok &= get("attn_q_norm.weight", &out->q_norm);
     ok &= get("attn_k_norm.weight", &out->k_norm);
     ok &= get("ffn_norm.weight",    &out->ffn_norm);
-    ok &= get("ffn_gate.weight",    &out->ffn_gate);
-    ok &= get("ffn_up.weight",      &out->ffn_up);
+    if (!get("ffn_gate_up.weight", &out->ffn_gate_up)) {
+        ok &= get("ffn_gate.weight", &out->ffn_gate);
+        ok &= get("ffn_up.weight", &out->ffn_up);
+    }
     ok &= get("ffn_down.weight",    &out->ffn_down);
     return ok;
 }
@@ -72,9 +76,22 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
     struct ggml_tensor* xn = rms_norm(ctx, x, w.attn_norm, eps);
 
     // ---- q, k, v (no bias in Qwen3) ----
-    struct ggml_tensor* q = ggml_mul_mat(ctx, w.attn_q, xn);
-    struct ggml_tensor* k = ggml_mul_mat(ctx, w.attn_k, xn);
-    struct ggml_tensor* v = ggml_mul_mat(ctx, w.attn_v, xn);
+    struct ggml_tensor *q, *k, *v;
+    if (w.attn_qkv) {
+        auto* qkv = ggml_mul_mat(ctx, w.attn_qkv, xn);
+        const auto slice = [&](int64_t width, int64_t offset) {
+            auto* view = ggml_view_2d(ctx, qkv, width, n_tokens * n_batch,
+                                     qkv->nb[1], offset * sizeof(float));
+            return maybe_cont(ctx, view);
+        };
+        q = slice(hd * n_h, 0);
+        k = slice(hd * n_kv_h, hd * n_h);
+        v = slice(hd * n_kv_h, hd * (n_h + n_kv_h));
+    } else {
+        q = ggml_mul_mat(ctx, w.attn_q, xn);
+        k = ggml_mul_mat(ctx, w.attn_k, xn);
+        v = ggml_mul_mat(ctx, w.attn_v, xn);
+    }
 
     // Reshape to [hd, n_h, seq, batch] and [hd, n_kv_h, seq, batch].
     q = ggml_reshape_4d(ctx, q, hd, n_h,    n_tokens, n_batch);
@@ -155,9 +172,16 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
 
     // ---- FFN: SwiGLU = down( silu(gate(x)) * up(x) ) ----
     struct ggml_tensor* hn = rms_norm(ctx, h, w.ffn_norm, eps);
-    struct ggml_tensor* g  = ggml_mul_mat(ctx, w.ffn_gate, hn);
-    struct ggml_tensor* u  = ggml_mul_mat(ctx, w.ffn_up,   hn);
-    struct ggml_tensor* f  = ggml_mul_mat(ctx, w.ffn_down, ggml_mul(ctx, ggml_silu(ctx, g), u));
+    struct ggml_tensor* activation;
+    if (w.ffn_gate_up) {
+        activation = ggml_swiglu(ctx, ggml_mul_mat(ctx, w.ffn_gate_up, hn));
+    } else {
+        auto* g = ggml_mul_mat(ctx, w.ffn_gate, hn);
+        auto* u = ggml_mul_mat(ctx, w.ffn_up, hn);
+        activation = hp.use_fused_swiglu ? ggml_swiglu_split(ctx, g, u)
+                                         : ggml_mul(ctx, ggml_silu(ctx, g), u);
+    }
+    struct ggml_tensor* f = ggml_mul_mat(ctx, w.ffn_down, activation);
 
     out.y = ggml_add(ctx, h, f);
     return out;

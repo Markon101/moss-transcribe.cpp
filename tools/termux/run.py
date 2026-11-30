@@ -44,7 +44,8 @@ def child_status(pid):
 
 def runtime_environment(runtime):
     lib = runtime / 'lib'
-    manifest = json.loads((runtime / 'manifest.json').read_text())
+    manifest_bytes = (runtime / 'manifest.json').read_bytes()
+    manifest = json.loads(manifest_bytes)
     for name, digest in manifest['files'].items():
         with (runtime / name).open('rb') as file:
             if hashlib.file_digest(file, 'sha256').hexdigest() != digest:
@@ -54,7 +55,8 @@ def runtime_environment(runtime):
     env.update(LD_LIBRARY_PATH=f'{lib}:/system/lib64:/vendor/lib64',
                ADSP_LIBRARY_PATH=str(lib),
                OCL_ICD_VENDORS='/vendor/lib64/libOpenCL.so',
-               GGML_HEXAGON_HOSTBUF='0')
+               GGML_HEXAGON_HOSTBUF='0',
+               MTD_AUDIO_CACHE_RUNTIME=hashlib.sha256(manifest_bytes).hexdigest())
     for name, value in {'MTD_THREADS': '4', 'GGML_HEXAGON_NHVX': '4',
                         'GGML_HEXAGON_OPPOLL': '1'}.items():
         env.setdefault(name, value)
@@ -115,6 +117,11 @@ def run(command, env, record, minimum, floor, timeout):
             status = {'command': command, 'device': env['MTD_DEVICE'],
                       'encoder': env['MTD_HTP_ENCODER'],
                       'flash_requested': env.get('MTD_HTP_FLASH_ATTN') == '1',
+                      'fused_swiglu_requested': env.get('MTD_HTP_FUSED_SWIGLU') == '1',
+                      'host_gather_requested': env.get('MTD_HTP_HOST_GATHER') == '1',
+                      'packed_projections_requested': env.get('MTD_HTP_PACKED_PROJECTIONS') == '1',
+                      'host_argmax_requested': env.get('MTD_HTP_HOST_ARGMAX') == '1',
+                      'encoder_flash_requested': env.get('MTD_ENCODER_FLASH_ATTN') == '1',
                       'child_exit': code,
                       'stop_reason': stop_reason, 'wall_s': time.monotonic() - start,
                       'admission_mib': minimum}
@@ -142,6 +149,7 @@ def main():
     parser.add_argument('--probe', action='store_true')
     parser.add_argument('--check', action='store_true', help='Check runtime and resources without inference')
     parser.add_argument('--flash-attn', action='store_true', help='Use HTP flash attention with F16 KV')
+    parser.add_argument('--encoder-flash-attn', action='store_true', help='Use fused Whisper attention')
     parser.add_argument('--max-new', type=int, default=256)
     parser.add_argument('--format', choices=['text', 'json', 'srt', 'ass'], default='text')
     parser.add_argument('--timeout', type=float, default=180)
@@ -157,6 +165,8 @@ def main():
                MTD_HTP_ENCODER=args.encoder)
     if args.flash_attn:
         env.update(MTD_HTP_FLASH_ATTN='1', MTD_FLASH_ATTN='1')
+    if args.encoder_flash_attn:
+        env['MTD_ENCODER_FLASH_ATTN'] = '1'
     if args.check:
         print(json.dumps({'runtime': 'hashes verified', 'model_exists': args.model.is_file(),
                           'foreground': foreground(), 'memory_mib': memory()}, indent=2))

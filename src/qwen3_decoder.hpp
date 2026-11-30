@@ -42,9 +42,14 @@ public:
     // s's hidden vector). Resets the cache to position 0. Writes the per-position
     // final-RMSNorm'd hidden states (token-major S*hidden) into *all_hidden.
     bool prefill(const std::vector<float>& embeds, int S, std::vector<float>* all_hidden);
+    bool prefill_last(const std::vector<float>& embeds, int S, std::vector<float>* last_hidden);
 
     // Tied lm_head: logits = token_embd.weight @ hidden_row -> [vocab].
     std::vector<float> logits_from_hidden(const std::vector<float>& hidden_row);
+
+    // Select the first maximal logit. The optional HTP host path reads the
+    // projection buffer directly instead of copying the entire vocabulary.
+    int32_t greedy_token_from_hidden(const std::vector<float>& hidden_row);
 
     // One decode step at the next position. embed: [hidden]. Returns the
     // final-RMSNorm'd hidden [hidden]; advances past_len().
@@ -54,7 +59,11 @@ public:
     int  past_len() const { return past_len_; }
 
 private:
-    bool run(const std::vector<float>& embeds, int T, std::vector<float>* out_hidden);
+    bool project_logits(const std::vector<float>& hidden_row, std::vector<float>* all,
+                        int32_t* selected);
+    bool host_argmax_ = false;
+    bool run(const std::vector<float>& embeds, int T, std::vector<float>* out_hidden,
+             bool last_only = false);
 
     Qwen3Hparams hp_{};
     std::vector<Qwen3Layer> layers_;

@@ -9,6 +9,9 @@
 #include <cstddef>
 #include <vector>
 
+#include <chrono>
+#include <cstdlib>
+
 namespace mt {
 
 AudioEncoder::AudioEncoder(ModelLoader& m) : m_(m) {}
@@ -41,6 +44,12 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
     int eD = 0;
     int total_token_len = 0;
 
+    const bool timing = std::getenv("MTD_TIMING") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    const auto ms = [](Clock::duration duration) {
+        return std::chrono::duration<double, std::milli>(duration).count();
+    };
+    double mel_ms = 0, encoder_ms = 0;
     const size_t total = samples16k.size();
     for (size_t off = 0; off < total; off += (size_t)chunk_samples) {
         const size_t unpadded = std::min((size_t)chunk_samples, total - off);
@@ -53,10 +62,14 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
         chunk.resize((size_t)chunk_samples, 0.0f);
 
         std::vector<float> feat; int n_mels = 0, T = 0;
+        const auto started = Clock::now();
         mel.compute(chunk, feat, n_mels, T);
+        const auto after_mel = Clock::now();
 
         std::vector<float> eh; int eT = 0, cD = 0;
         enc.encode(feat, n_mels, T, eh, eT, cD);
+        mel_ms += ms(after_mel - started);
+        encoder_ms += ms(Clock::now() - after_mel);
         if (eD == 0) eD = cD;
         else if (cD != eD) { MT_LOGE("AudioEncoder: eD mismatch %d vs %d", cD, eD); return out; }
 
@@ -73,7 +86,12 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
 
     AudioAdaptor ad(m_);
     int N = 0, H = 0;
+    const auto started = Clock::now();
     ad.apply(concat, concatT, eD, out, N, H);
+    if (timing) {
+        MT_LOGI("time audio: mel=%.1f ms whisper=%.1f ms adaptor=%.1f ms",
+                mel_ms, encoder_ms, ms(Clock::now() - started));
+    }
     if (N != total_token_len) {
         MT_LOGW("AudioEncoder: adaptor N=%d != Sum(token_len)=%d", N, total_token_len);
     }

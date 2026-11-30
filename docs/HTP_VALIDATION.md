@@ -89,6 +89,83 @@ restricted to the decoder, so the stage gain is the relevant
 optimization result. One pair establishes a device-specific
 observation and leaves broader prompt and speaker coverage open.
 
+## Qwen3-TTS decoder transfers
+
+The independent switches in the [Termux guide](TERMUX_HTP.md) port
+Qwen3-TTS's fused SwiGLU and the idea of gathering token rows directly
+from CPU storage. Here the tied table already resides on CPU and
+retains its native Q8 layout. The direct path uses the existing ggml
+row dequantizer.
+
+Both fixtures matched the corresponding flash baseline and the saved
+CPU JSON byte for byte. With F32 KV and explicit attention, both
+switches also matched the saved 11-second HTP baseline byte for byte.
+Timing runs used CPU Whisper, flash attention,
+and placement logging disabled. The handset stayed in foreground with
+allowed CPUs `0-7` in all listed runs.
+
+| Fixture | Switches | Generation stage |
+| --- | --- | ---: |
+| 11 s | Baseline before | 1.620 s |
+| 11 s | Fused SwiGLU | 1.613 s |
+| 11 s | Direct host gather | 1.696 s |
+| 11 s | Both | 1.699 s |
+| 11 s | Baseline after | 1.701 s |
+| 44 s | Baseline before | 7.318 s |
+| 44 s | Both | 7.307 s |
+| 44 s | Baseline after | 7.297 s |
+
+The separate placement run with both switches reduced scheduled HTP
+operations from 702 to 674 per decoder graph. Each graph still placed
+196 matrix products and 28 flash operations on HTP in one split,
+with zero CPU operations inside the decoder graph. The observed
+generation times remain within run-to-run variation. Both switches
+remain off by default.
+
+## Combined encoder and decoder experiments
+
+The 11-second fixture compared explicit and fused attention in the
+same mixed HTP Whisper profile. All arms used the packed decoder,
+host gather and selection, four mel workers, and decoder flash
+attention. Placement logging was disabled during timing. The child
+remained in foreground with allowed CPUs `0-7`.
+
+| Arm | Whisper stage | Process wall |
+| --- | ---: | ---: |
+| Explicit before | 11.15 s | 13.56 s |
+| Fused F16 | 7.84 s | 11.02 s |
+| Explicit after | 14.05 s | 17.03 s |
+
+The three transcripts were byte-identical. A separate placement run
+recorded all 24 Whisper flash operations on HTP. The graph retained
+144 CPU matrix products from the large projections. The CPU F32
+fused variant was slower in its sampled 44-second comparison.
+Its text and labels matched, with timestamp offsets up to 40 ms on
+that fixture and 70 ms on the short CPU-Whisper comparison.
+
+The packed decoder replaced 140 original uploads with 56 packed
+uploads at model load. The flash decode trace went from 196 to 112
+matrix products per token, with all 28 flash operations still on HTP
+in one split and zero CPU operations inside the transformer graph.
+For the 44-second warm-cache fixture, generation took 6.92 s before,
+7.08 s with packing, host gather and host selection, and 7.22 s after.
+The output matched byte for byte. The measured CPU vocabulary
+projection and selection took 1.31 to 1.49 s across those three runs.
+
+A separate local 60-second recording segment used the complete mixed
+HTP encoder and decoder stack. The cold and warm transcripts matched
+the saved baseline byte for byte. The audio stage took 16.17 s cold
+and 9.2 ms warm. Process wall was 29.56 s cold and 13.53 s warm. Cold
+placement verified 24 HTP flash operations in each Whisper window and
+112 matrix products per decoder step. Flipping a byte in a separate
+short cache entry caused a miss and rebuilt the original bytes.
+The repaired transcript matched its cold control.
+
+These tests use one handset and the pinned Q8_0 checkpoint. Fused
+encoder attention, packed projections, host selection and the cache
+remain opt-in. Greedy prefill returns the last row while the standalone
+full-prefill interface remains available for parity tests.
+
 ## Other checks
 
 Both the Termux HTP build and the build using upstream's pinned ggml

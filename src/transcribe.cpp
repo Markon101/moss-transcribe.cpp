@@ -2,6 +2,7 @@
 
 #include "audio_io.hpp"
 #include "audio_encoder.hpp"
+#include "audio_cache.hpp"
 #include "audio_span.hpp"
 #include "tokenizer.hpp"
 #include "generate.hpp"
@@ -30,9 +31,20 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
     const auto started = Clock::now();
 
     // 2. Audio front end -> audio_embeds [hidden x n_tokens].
-    AudioEncoder aenc(m);
     int n_tokens = 0;
-    std::vector<float> audio_embeds = aenc.encode(samples, n_tokens, hidden);
+    std::vector<float> audio_embeds;
+    const auto cache = audio_cache_path(samples, m.audio_cache_identity());
+    if (read_audio_cache(cache, hidden, audio_embeds)) {
+        n_tokens = static_cast<int>(audio_embeds.size() / hidden);
+        MT_LOGI("audio cache: hit");
+    } else {
+        AudioEncoder aenc(m);
+        audio_embeds = aenc.encode(samples, n_tokens, hidden);
+        if (!cache.empty() && n_tokens > 0 && !audio_embeds.empty()) {
+            write_audio_cache(cache, audio_embeds);
+            MT_LOGI("audio cache: miss");
+        }
+    }
     if (audio_embeds.empty() || n_tokens <= 0) {
         MT_LOGE("transcribe_pcm16k: audio encoding failed");
         return {};

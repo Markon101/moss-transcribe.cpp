@@ -52,6 +52,7 @@ set(MT_SRC
   src/qwen3_decoder.cpp
   src/generate.cpp
   src/audio_encoder.cpp
+  src/audio_cache.cpp
   src/transcribe.cpp
   src/transcript_parser.cpp
   src/subtitle.cpp
@@ -65,6 +66,13 @@ else()
 endif()
 target_include_directories(moss-transcribe PUBLIC include PRIVATE src third_party)
 target_link_libraries(moss-transcribe PUBLIC ggml)
+if(UNIX)
+  find_package(OpenSSL QUIET)
+  if(OpenSSL_FOUND)
+    target_compile_definitions(moss-transcribe PRIVATE MT_AUDIO_CACHE)
+    target_link_libraries(moss-transcribe PRIVATE OpenSSL::Crypto)
+  endif()
+endif()
 
 if(MT_BUILD_CLI)
   add_executable(moss-transcribe-cli src/cli.cpp)

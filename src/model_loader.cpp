@@ -1,9 +1,14 @@
 #include "model_loader.hpp"
 #include "backend.hpp"
+#include "audio_cache.hpp"
 #include "common.hpp"
 #include "ggml-cpu.h"
 
 #include <cstdio>
+#include <cstdlib>
+#include <initializer_list>
+#include <unordered_set>
+#include <utility>
 #include <cstring>
 #include <vector>
 
@@ -34,6 +39,39 @@ ggml_backend_buffer_t allocate_host_weights(const std::vector<ggml_tensor*>& wei
     return buffer;
 }
 
+struct WeightUpload {
+    ggml_tensor* target;
+    std::vector<int64_t> indices;
+};
+
+// A packed tensor replaces its input weights in the allocation and consumes
+// their original GGUF rows. Hexagon repacks the combined bytes once on upload.
+void add_packed_projection(ggml_context* ctx, gguf_context* gguf,
+                           ggml_context* gguf_tensors, const std::string& prefix,
+                           const char* target, int64_t width,
+                           std::initializer_list<std::pair<const char*, int64_t>> inputs,
+                           std::vector<WeightUpload>& uploads,
+                           std::unordered_set<int64_t>& consumed) {
+    if (width <= 0 || width % 128) return;
+    std::vector<int64_t> indices;
+    int64_t rows = 0;
+    for (const auto& [suffix, expected_rows] : inputs) {
+        const std::string name = prefix + suffix;
+        const int64_t index = gguf_find_tensor(gguf, name.c_str());
+        const auto* t = ggml_get_tensor(gguf_tensors, name.c_str());
+        if (index < 0 || !t || t->type != GGML_TYPE_Q8_0 ||
+            ggml_n_dims(t) != 2 || t->ne[0] != width ||
+            expected_rows <= 0 || t->ne[1] != expected_rows) return;
+        rows += expected_rows;
+        indices.push_back(index);
+    }
+    if (rows > 16384) return;
+    auto* packed = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, rows);
+    ggml_set_name(packed, (prefix + target).c_str());
+    for (int64_t index : indices) consumed.insert(index);
+    uploads.push_back({packed, std::move(indices)});
+}
+
 }  // namespace
 
 ModelLoader::ModelLoader() = default;
@@ -45,6 +83,7 @@ ModelLoader::~ModelLoader() {
     if (backend_buffer_) ggml_backend_buffer_free(backend_buffer_);
     if (host_buffer_)    ggml_backend_buffer_free(host_buffer_);
     if (gguf_)           gguf_free(gguf_);
+    if (packed_ctx_)     ggml_free(packed_ctx_);
     if (ctx_)            ggml_free(ctx_);
 }
 
@@ -100,6 +139,55 @@ bool ModelLoader::load(const std::string& path) {
         }
     }
 
+    audio_cache_identity_ = audio_cache_model_identity(path);
+    const char* pack = std::getenv("MTD_HTP_PACKED_PROJECTIONS");
+    const bool packed = n > 0 && htp_enabled() && pack && std::strcmp(pack, "1") == 0;
+    std::vector<WeightUpload> uploads;
+    uploads.reserve(static_cast<size_t>(n));
+    std::unordered_set<int64_t> consumed;
+    auto* weight_ctx = ctx_;
+    if (packed) {
+        ggml_init_params params{};
+        params.no_alloc = true;
+        params.mem_size = (static_cast<size_t>(n) + 1) * ggml_tensor_overhead();
+        packed_ctx_ = ggml_init(params);
+        if (!packed_ctx_) return false;
+        weight_ctx = packed_ctx_;
+        const int64_t q_rows = static_cast<int64_t>(cfg_.text_heads) * cfg_.text_head_dim;
+        const int64_t kv_rows = static_cast<int64_t>(cfg_.text_kv_heads) * cfg_.text_head_dim;
+        for (int layer = 0; layer < cfg_.text_layers; ++layer) {
+            const auto prefix = "qwen3.blk." + std::to_string(layer) + ".";
+            add_packed_projection(weight_ctx, gguf_, ctx_, prefix, "attn_qkv.weight", cfg_.text_hidden,
+                                  {{"attn_q.weight", q_rows}, {"attn_k.weight", kv_rows},
+                                   {"attn_v.weight", kv_rows}}, uploads, consumed);
+            add_packed_projection(weight_ctx, gguf_, ctx_, prefix, "ffn_gate_up.weight", cfg_.text_hidden,
+                                  {{"ffn_gate.weight", cfg_.text_ffn},
+                                   {"ffn_up.weight", cfg_.text_ffn}}, uploads, consumed);
+        }
+        MT_LOGI("ModelLoader: packed %zu decoder projections replacing %zu source tensors",
+                uploads.size(), consumed.size());
+        tensor_names_.clear();
+        tensor_by_name_.clear();
+    }
+    for (int64_t index = 0; index < n; ++index) {
+        const char* name = gguf_get_tensor_name(gguf_, index);
+        if (!name || consumed.count(index)) continue;
+        auto* tensor = ggml_get_tensor(ctx_, name);
+        if (!tensor) continue;
+        if (packed) {
+            tensor = ggml_dup_tensor(weight_ctx, tensor);
+            ggml_set_name(tensor, name);
+        }
+        uploads.push_back({tensor, {index}});
+    }
+    if (packed) {
+        for (const auto& upload : uploads) {
+            const char* name = ggml_get_name(upload.target);
+            tensor_names_.emplace_back(name);
+            tensor_by_name_.emplace(name, upload.target);
+        }
+    }
+
     // Keep the tied token table in its original layout for CPU gathers and
     // logits. Optionally keep Whisper weights on the same host buffer.
     if (n > 0 && htp_enabled()) {
@@ -126,7 +214,7 @@ bool ModelLoader::load(const std::string& path) {
     // through ggml_backend_tensor_{set,get}. Tensor-less ggufs (e.g. the
     // tokenizer-only file) skip allocation entirely.
     if (n > 0) {
-        backend_buffer_ = ggml_backend_alloc_ctx_tensors(ctx_, mt::backend());
+        backend_buffer_ = ggml_backend_alloc_ctx_tensors(weight_ctx, mt::backend());
         if (!backend_buffer_) {
             MT_LOGE("ModelLoader: backend_alloc_ctx_tensors failed");
             return false;
@@ -150,24 +238,32 @@ bool ModelLoader::load(const std::string& path) {
     const size_t data_off = gguf_get_data_offset(gguf_);
     const bool cpu_backend = ggml_backend_is_cpu(mt::backend());
     std::vector<uint8_t> stage;
-    for (int64_t i = 0; i < n; ++i) {
-        const char* name = gguf_get_tensor_name(gguf_, i);
-        if (!name) continue;
-        struct ggml_tensor* t = ggml_get_tensor(ctx_, name);
-        if (!t) continue;
-        const size_t off = data_off + gguf_get_tensor_offset(gguf_, i);
-        const size_t sz  = gguf_get_tensor_size(gguf_, i);
-        if (sz == 0) continue;
+    for (const auto& upload : uploads) {
+        auto* t = upload.target;
+        const size_t bytes = ggml_nbytes(t);
+        if (!bytes) continue;
         const bool direct = cpu_backend || t->buffer == host_buffer_;
-        if (!direct && stage.size() < sz) stage.resize(sz);
-        void* destination = direct ? t->data : stage.data();
-        if (std::fseek(fp, static_cast<long>(off), SEEK_SET) != 0
-         || std::fread(destination, 1, sz, fp) != sz) {
-            MT_LOGE("ModelLoader: read failed for tensor %s", name);
+        if (!direct && stage.size() < bytes) stage.resize(bytes);
+        auto* destination = direct ? static_cast<uint8_t*>(t->data) : stage.data();
+        size_t written = 0;
+        for (const auto index : upload.indices) {
+            const size_t offset = data_off + gguf_get_tensor_offset(gguf_, index);
+            const size_t size = gguf_get_tensor_size(gguf_, index);
+            if (size > bytes - written ||
+                std::fseek(fp, static_cast<long>(offset), SEEK_SET) != 0 ||
+                std::fread(destination + written, 1, size, fp) != size) {
+                MT_LOGE("ModelLoader: read failed for tensor %s", ggml_get_name(t));
+                std::fclose(fp);
+                return false;
+            }
+            written += size;
+        }
+        if (written != bytes) {
+            MT_LOGE("ModelLoader: GGUF size mismatch for tensor %s", ggml_get_name(t));
             std::fclose(fp);
             return false;
         }
-        if (!direct) ggml_backend_tensor_set(t, stage.data(), 0, sz);
+        if (!direct) ggml_backend_tensor_set(t, stage.data(), 0, bytes);
     }
     std::fclose(fp);
 

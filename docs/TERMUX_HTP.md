@@ -81,6 +81,50 @@ placement JSONL. Set `MTD_TIMING=1` to log audio, prompt, and generation
 stage timings. Use `--no-placement` for timing comparisons and run a
 separate placement-enabled control. See [validation](HTP_VALIDATION.md).
 
+Two independent HTP switches are available for comparative testing.
+`MTD_HTP_FUSED_SWIGLU=1` replaces the decoder's separate SiLU and
+multiply with ggml's fused SwiGLU. `MTD_HTP_HOST_GATHER=1` reads the
+CPU-owned token table one row at a time through ggml's backend API,
+avoiding a separate gather graph. Both switches default off and apply
+with either decoder attention mode. Run records include the requested
+switch settings.
+
+## Combine the optional acceleration paths
+
+Use `--encoder htp --encoder-flash-attn` for the mixed Whisper graph
+with fused F16 attention. The CPU encoder can also use
+`--encoder-flash-attn` with F32 attention. Both are experimental.
+The HTP route retains CPU fallback for the large Whisper projections.
+The link launcher saves the encoder flags and decoder switches
+with the batch for resume.
+
+`MTD_HTP_PACKED_PROJECTIONS=1` packs eligible Q8_0 Q/K/V and gate/up
+weights while loading. The loader replaces the separate tensors in
+its backend allocation and preserves them for groups with unsupported
+shapes or types. The packed gate/up graph uses fused SwiGLU.
+`MTD_HTP_HOST_ARGMAX=1` selects the first maximum directly in the
+CPU vocabulary output buffer. Greedy prefill returns one hidden row.
+The full-logits and full-prefill interfaces remain available for parity
+checks.
+
+Set `MTD_AUDIO_CACHE_DIR` to a private directory to reuse post-adaptor
+audio embeddings across runs with the same audio, model, and encoder
+settings. This feature requires a build with OpenSSL. Cache files use
+checksums and atomic publication. The decoder runs again on each hit,
+so decoder settings can vary while reusing the same encoded input.
+
+```sh
+MTD_TIMING=1 MTD_MEL_THREADS=4 MTD_HTP_PACKED_PROJECTIONS=1 \
+  MTD_HTP_HOST_GATHER=1 MTD_HTP_HOST_ARGMAX=1 \
+  MTD_AUDIO_CACHE_DIR="$PWD/.cache/audio-embeddings" \
+  python tools/termux/run.py tests/fixtures/short.wav \
+    --encoder htp --encoder-flash-attn --flash-attn --max-new 128 --format json
+```
+
+`MTD_TIMING=1` also reports mel, Whisper, adaptor, decoder prefill,
+decode steps, token gather, and vocabulary projection with selection.
+Use a warm cache to compare decoder variants on identical embeddings.
+
 ## Diagnose a failed run
 
 - Missing HTP0 or HTP registry mismatch fails the explicit NPU request.

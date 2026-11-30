@@ -35,6 +35,7 @@ public:
 
     // Parsed model configuration (populated by load()).
     const Config& config() const { return cfg_; }
+    const std::string& audio_cache_identity() const { return audio_cache_identity_; }
 
     // Tensor lookup. Returns nullptr if not found.
     struct ggml_tensor* tensor(const std::string& name) const;
@@ -72,6 +73,7 @@ private:
 
     struct gguf_context*      gguf_           = nullptr;
     struct ggml_context*      ctx_            = nullptr;  // tensor metadata
+    struct ggml_context*      packed_ctx_    = nullptr;  // model tensors when projections are packed
     struct ggml_context*      promote_ctx_    = nullptr;  // f32 promoted tensors
     ggml_backend_buffer_t     backend_buffer_ = nullptr;  // owns the actual weight data
     ggml_backend_buffer_t     host_buffer_    = nullptr;  // owns host-resident HTP weights
@@ -80,6 +82,7 @@ private:
     std::vector<std::string>  tensor_names_;
     std::unordered_map<std::string, struct ggml_tensor*> tensor_by_name_;
     Config                    cfg_{};
+    std::string                audio_cache_identity_;
 };
 
 }  // namespace mt

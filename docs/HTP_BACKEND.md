@@ -34,14 +34,38 @@ when the external runtime is omitted.
    result layout. That profile rejects CPU placement of the flash op.
    The JSONL trace reports HTP and CPU flash counts independently.
 
+## Optional projection packing and encoder reuse
+
+The packed decoder reads original GGUF Q8 rows in Q/K/V or gate/up
+order and uploads each combined tensor once. It replaces the source
+tensors in a separate runtime metadata context. Flash decoder
+prefill materializes strided Q/K/V slices when multiple positions
+are present. A single-token step can use contiguous views.
+The process-wide scheduler retains the runtime's layout and alias guards.
+
+The experimental Whisper flash graph replaces explicit score,
+softmax, and value multiplication with bidirectional fused attention.
+The host route uses F32 KV. The mixed HTP encoder casts K/V to F16
+before the flash operation. This avoids handing explicit score tensors
+to the CPU fallback, while Q8 projections retain the runtime's
+1,024-row limit.
+
+The audio cache is placed after the adaptor and before prompt tokenization.
+Its key covers normalized PCM, the GGUF file identity, the runtime
+manifest when launched from Termux, the backend and encoder settings,
+and a cache version. Bump the version when audio arithmetic or the
+format changes. The cache checksum joins the payload with the entry
+name. Validate each encoder change against cold and warm outputs before
+promoting its profile.
+
 ## Optimization priorities
 
 - Start with the CPU Whisper profile and measure phase costs. A short WAV
   is padded to the full Whisper window, giving 1,500 encoder positions.
   The tested HTP Q8 matrix path caps input rows at 1,024, so most Whisper
   matrices stay on CPU when the mixed scheduler tries the full encoder.
-- Consider tiled Q8 Whisper projections or a fused bidirectional
-  attention path after measuring where CPU Whisper consumes time. Start
+- Consider tiled Q8 Whisper projections after measuring the remaining
+  cost of CPU projection fallback in the fused encoder. Start
   from the real 1,500-position graph and compare encoder output against
   CPU before evaluating transcripts. Moving individual small operations
   can introduce many CPU/DSP boundaries.

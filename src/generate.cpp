@@ -7,8 +7,10 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -41,6 +43,12 @@ static bool embed_rows_f32_host(struct ggml_tensor* tok, const int32_t* ids,
         MT_LOGE("embed_rows_f32_host: token_embd rows are not dense");
         return false;
     }
+    for (int p = 0; p < n_ids; ++p) {
+        if (ids[p] < 0 || ids[p] >= tok->ne[1]) {
+            MT_LOGE("embed_rows_f32_host: token id %d out of range", (int)ids[p]);
+            return false;
+        }
+    }
     out->resize((size_t)n_ids * (size_t)hidden);
     std::vector<uint8_t> raw(row_bytes);
     for (int p = 0; p < n_ids; ++p) {
@@ -58,7 +66,18 @@ static bool embed_rows_f32_host(struct ggml_tensor* tok, const int32_t* ids,
 
 bool embed_rows_f32(struct ggml_tensor* tok, const int32_t* ids,
                     int n_ids, int hidden, std::vector<float>* out) {
-    if (!tok || !ids || n_ids <= 0 || hidden <= 0 || !out) return false;
+    if (!tok || !ids || n_ids <= 0 || hidden <= 0 || tok->ne[0] != hidden || !out) return false;
+
+    const bool host = htp_enabled();
+    static const bool direct_gather = [] {
+        const char* value = std::getenv("MTD_HTP_HOST_GATHER");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    // The HTP model loader keeps the tied table in its original CPU layout.
+    // Reading its rows directly avoids building a CPU graph for each token.
+    if (host && direct_gather && tok->buffer && ggml_backend_buffer_is_host(tok->buffer)) {
+        return embed_rows_f32_host(tok, ids, n_ids, hidden, out);
+    }
 
     const size_t max_nodes = 8;
     size_t buf_sz = ggml_tensor_overhead() * max_nodes + ggml_graph_overhead() +
@@ -76,7 +95,6 @@ bool embed_rows_f32(struct ggml_tensor* tok, const int32_t* ids,
     // GPU backends support GET_ROWS only for a subset of src types (ggml's
     // CUDA backend aborts on K-quants), so ask first and dequantize the rows
     // on the host when the op can't run on the active backend.
-    const bool host = htp_enabled();
     if (!host && !ggml_backend_supports_op(backend(), rows)) {
         static std::once_flag warn_once;
         std::call_once(warn_once, [&] {
@@ -188,13 +206,6 @@ std::vector<float> embed_token(ModelLoader& m, int32_t t, int hidden) {
     return out;
 }
 
-// argmax with FIRST-index-on-tie semantics (torch argmax): strict >.
-static int argmax_first(const std::vector<float>& v) {
-    int best = 0;
-    for (int i = 1; i < (int)v.size(); ++i) if (v[i] > v[best]) best = i;
-    return best;
-}
-
 std::vector<int32_t> greedy_generate(Qwen3Decoder& dec, ModelLoader& m,
                                      const std::vector<float>& fused, int seq,
                                      int max_new, int eos) {
@@ -205,28 +216,40 @@ std::vector<int32_t> greedy_generate(Qwen3Decoder& dec, ModelLoader& m,
         return ids;
     }
 
-    std::vector<float> hid;
-    if (!dec.prefill(fused, seq, &hid)) { MT_LOGE("greedy_generate: prefill failed"); return ids; }
-    if ((int)hid.size() < H * seq) { MT_LOGE("greedy_generate: short prefill hidden"); return ids; }
+    const bool timing = std::getenv("MTD_TIMING") != nullptr;
+    using Clock = std::chrono::steady_clock;
+    double prefill_ms = 0, gather_ms = 0, decode_ms = 0, vocab_ms = 0;
+    const auto measure = [timing](double& elapsed, auto fn) {
+        if (!timing) return fn();
+        const auto since = Clock::now();
+        auto result = fn();
+        elapsed += std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+        return result;
+    };
 
-    // Logits from the last prefilled position.
-    std::vector<float> last(hid.end() - H, hid.end());
-    std::vector<float> logits = dec.logits_from_hidden(last);
-    if (logits.empty()) { MT_LOGE("greedy_generate: logits failed"); return ids; }
+    std::vector<float> last;
+    if (!measure(prefill_ms, [&] { return dec.prefill_last(fused, seq, &last); }) ||
+        last.size() != static_cast<size_t>(H)) {
+        MT_LOGE("greedy_generate: prefill failed");
+        return ids;
+    }
 
+    int32_t token = measure(vocab_ms, [&] { return dec.greedy_token_from_hidden(last); });
     ids.reserve((size_t)max_new);
     for (;;) {
-        int t = argmax_first(logits);
-        ids.push_back(t);
-        if (t == eos) break;
-        if ((int)ids.size() >= max_new) break;
+        if (token < 0) { MT_LOGE("greedy_generate: logits failed"); return {}; }
+        ids.push_back(token);
+        if (token == eos || static_cast<int>(ids.size()) >= max_new) break;
 
-        std::vector<float> emb = embed_token(m, t, H);
-        if (emb.empty()) { MT_LOGE("greedy_generate: embed failed @%d", t); return {}; }
-        std::vector<float> h1 = dec.decode_one(emb);
+        auto emb = measure(gather_ms, [&] { return embed_token(m, token, H); });
+        if (emb.empty()) { MT_LOGE("greedy_generate: embed failed @%d", token); return {}; }
+        auto h1 = measure(decode_ms, [&] { return dec.decode_one(emb); });
         if ((int)h1.size() < H) { MT_LOGE("greedy_generate: decode_one failed"); return {}; }
-        logits = dec.logits_from_hidden(h1);
-        if (logits.empty()) { MT_LOGE("greedy_generate: logits failed"); return {}; }
+        token = measure(vocab_ms, [&] { return dec.greedy_token_from_hidden(h1); });
+    }
+    if (timing) {
+        MT_LOGI("time decoder: prefill=%.1f ms gather=%.1f ms decode=%.1f ms vocab=%.1f ms",
+                prefill_ms, gather_ms, decode_ms, vocab_ms);
     }
     return ids;
 }
