@@ -3,6 +3,8 @@
 #include "ggml-backend.h"
 #include <cmath>
 #include <algorithm>
+#include <cstdlib>
+#include <future>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -79,33 +81,54 @@ void WhisperMel::compute(const std::vector<float>& samples, std::vector<float>& 
         x[(size_t)pad + N + i] = samples[(size_t)(N - 2 - i)];
 
     out.assign((size_t)n_mels_ * n_frames, 0.0f);
-    std::vector<float> frame(n_fft_);
-    std::vector<double> power(n_bins_);
+    // Each STFT frame writes distinct output elements. Keep the same
+    // reductions within a frame and normalize after all frames are ready.
+    const auto compute_frames = [&](int first, int last) {
+        std::vector<float> frame(n_fft_);
+        std::vector<double> power(n_bins_);
 
-    for (int t = 0; t < n_frames; ++t) {
-        const int start = t * hop_;
-        for (int n = 0; n < n_fft_; ++n) frame[n] = x[(size_t)start + n] * window_[n];
+        for (int t = first; t < last; ++t) {
+            const int start = t * hop_;
+            for (int n = 0; n < n_fft_; ++n) frame[n] = x[(size_t)start + n] * window_[n];
 
-        // Power spectrum |rfft(frame)|^2 over n_bins bins (computed once/frame).
-        for (int b = 0; b < n_bins_; ++b) {
-            const float* cr = &cos_[(size_t)b * n_fft_];
-            const float* sr = &sin_[(size_t)b * n_fft_];
-            double re = 0.0, im = 0.0;
-            for (int n = 0; n < n_fft_; ++n) {
-                re += (double)frame[n] * cr[n];
-                im -= (double)frame[n] * sr[n];
+            // Power spectrum |rfft(frame)|^2 over n_bins bins (computed once/frame).
+            for (int b = 0; b < n_bins_; ++b) {
+                const float* cr = &cos_[(size_t)b * n_fft_];
+                const float* sr = &sin_[(size_t)b * n_fft_];
+                double re = 0.0, im = 0.0;
+                for (int n = 0; n < n_fft_; ++n) {
+                    re += (double)frame[n] * cr[n];
+                    im -= (double)frame[n] * sr[n];
+                }
+                power[b] = re * re + im * im;
             }
-            power[b] = re * re + im * im;
-        }
 
-        // Mel projection: fb (n_mels x n_bins) @ power, then log10.
-        for (int mel = 0; mel < n_mels_; ++mel) {
-            const float* fbrow = &fb_[(size_t)mel * n_bins_];
-            double acc = 0.0;
-            for (int b = 0; b < n_bins_; ++b) acc += (double)fbrow[b] * power[b];
-            out[(size_t)mel * n_frames + t] =
-                (float)std::log10(std::max(acc, 1e-10));
+            // Mel projection: fb (n_mels x n_bins) @ power, then log10.
+            for (int mel = 0; mel < n_mels_; ++mel) {
+                const float* fbrow = &fb_[(size_t)mel * n_bins_];
+                double acc = 0.0;
+                for (int b = 0; b < n_bins_; ++b) acc += (double)fbrow[b] * power[b];
+                out[(size_t)mel * n_frames + t] =
+                    (float)std::log10(std::max(acc, 1e-10));
+            }
         }
+    };
+
+    const char* threads = std::getenv("MTD_MEL_THREADS");
+    const long requested = threads ? std::strtol(threads, nullptr, 10) : 1;
+    const int workers = std::min(n_frames, static_cast<int>(std::clamp(requested, 1L, 8L)));
+    if (workers <= 1) {
+        compute_frames(0, n_frames);
+    } else {
+        std::vector<std::future<void>> tasks;
+        tasks.reserve(workers - 1);
+        for (int worker = 1; worker < workers; ++worker) {
+            tasks.push_back(std::async(std::launch::async, compute_frames,
+                                      worker * n_frames / workers,
+                                      (worker + 1) * n_frames / workers));
+        }
+        compute_frames(0, n_frames / workers);
+        for (auto& task : tasks) task.get();
     }
 
     // Per-chunk normalization over the full (n_mels, n_frames):

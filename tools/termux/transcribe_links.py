@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Download audio-only links and transcribe them with the Termux HTP runner."""
 import argparse
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import wave
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_RATE = 16000
+DEFAULT_CHUNK_SECONDS = 60
+DEFAULT_MAX_NEW = 640
 
 
 def read_urls():
@@ -47,6 +50,7 @@ def download_audio(url, folder):
 
 def convert_audio(source, folder):
     wav = folder / 'audio.wav'
+    temporary = wav.with_suffix('.partial.wav')
     env = os.environ.copy()
     prefix = env.get('PREFIX')
     if env.get('TERMUX_VERSION') and prefix:
@@ -54,11 +58,12 @@ def convert_audio(source, folder):
         if libc.is_file():
             preload = env.get('LD_PRELOAD')
             env['LD_PRELOAD'] = f'{libc}:{preload}' if preload else str(libc)
-    command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-n',
+    command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
                '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', str(SAMPLE_RATE),
-               '-c:a', 'pcm_s16le', str(wav)]
+               '-c:a', 'pcm_s16le', str(temporary)]
     with (folder / 'ffmpeg.log').open('w') as log:
         subprocess.run(command, stdin=subprocess.DEVNULL, stderr=log, env=env, check=True)
+    temporary.replace(wav)
     return wav
 
 
@@ -71,15 +76,28 @@ def chunks(wav, seconds):
         params = source.getparams()
         for number, start in enumerate(range(0, source.getnframes(), limit), 1):
             name = wav.with_name(f'chunk-{number:03}.wav')
-            with wave.open(str(name), 'wb') as target:
-                target.setparams(params)
-                target.writeframes(source.readframes(limit))
+            if not name.is_file():
+                temporary = name.with_suffix('.partial.wav')
+                source.setpos(start)
+                with wave.open(str(temporary), 'wb') as target:
+                    target.setparams(params)
+                    target.writeframes(source.readframes(limit))
+                temporary.replace(name)
             yield name, start / SAMPLE_RATE
 
 
 def transcribe_chunk(wav, command):
     result = wav.with_suffix('.json')
-    with result.open('w') as output, wav.with_suffix('.log').open('w') as log:
+    try:
+        rows = json.loads(result.read_text())
+        if isinstance(rows, list):
+            print(f'  Reusing {result.name}', file=sys.stderr, flush=True)
+            return rows
+    except (FileNotFoundError, ValueError):
+        pass
+    temporary = result.with_suffix('.partial.json')
+    log_path = wav.with_suffix('.log')
+    with temporary.open('w') as output, log_path.open('a') as log:
         with subprocess.Popen([*command, str(wav)], stdin=subprocess.DEVNULL,
                               stdout=output, stderr=log) as process:
             try:
@@ -89,9 +107,15 @@ def transcribe_chunk(wav, command):
                     process.send_signal(signal.SIGINT)
                     process.wait()
                 raise
-        if code:
-            raise ValueError(f'HTP exited with status {code}. See {wav.with_suffix(".log")}')
-    return json.loads(result.read_text())
+    if code:
+        lines = log_path.read_text().splitlines()
+        detail = f' {lines[-1]}' if lines else ''
+        raise ValueError(f'HTP exited with status {code}.{detail} Log: {log_path}')
+    rows = json.loads(temporary.read_text())
+    if not isinstance(rows, list):
+        raise ValueError(f'Invalid transcript for {wav.name}')
+    temporary.replace(result)
+    return rows
 
 
 def timestamp(seconds):
@@ -101,12 +125,84 @@ def timestamp(seconds):
     return f'{hours:02}:{minutes:02}:{seconds:02}.{millis:03}'
 
 
-def process_link(url, folder, command, seconds):
-    (folder / 'source-url.txt').write_text(url + '\n')
-    wav = convert_audio(download_audio(url, folder), folder)
+def replace_text(path, text):
+    temporary = path.with_suffix(path.suffix + '.partial')
+    temporary.write_text(text)
+    temporary.replace(path)
+
+
+def write_transcripts(folder, segments):
+    replace_text(folder / 'transcript.json', json.dumps(segments, ensure_ascii=False, indent=2) + '\n')
+    text = [f'{timestamp(s["start"])} --> {timestamp(s["end"])} [{s["speaker"]}] {s["text"]}'
+            for s in segments]
+    replace_text(folder / 'transcript.txt', '\n'.join(text) + '\n')
+
+
+def link_profile(folder, args):
+    profile_path = folder / 'settings.json'
+    model = str(args.model.resolve())
+    requested = {'chunk_seconds': args.chunk_seconds, 'max_new': args.max_new,
+                 'no_flash_attn': args.no_flash_attn}
+    if profile_path.is_file():
+        profile = json.loads(profile_path.read_text())
+    else:
+        profile = {'model': model, 'chunk_seconds': DEFAULT_CHUNK_SECONDS,
+                   'max_new': DEFAULT_MAX_NEW, 'no_flash_attn': False}
+        # Batches from the first release predate settings.json. Recover their
+        # split size and inference settings from the files that already exist.
+        first = folder / 'chunk-001.wav'
+        if first.is_file():
+            with wave.open(str(first), 'rb') as wav:
+                profile['chunk_seconds'] = wav.getnframes() // wav.getframerate()
+        logs = sorted(folder.glob('chunk-*.log'))
+        if (folder / 'audio.log').is_file():
+            logs.insert(0, folder / 'audio.log')
+        if logs:
+            profile['max_new'] = 512
+            for line in logs[0].read_text().splitlines():
+                if line.startswith('Run records: '):
+                    status_path = Path(line.removeprefix('Run records: ')) / 'status.json'
+                    if status_path.is_file():
+                        status = json.loads(status_path.read_text())
+                        command = status['command']
+                        profile['model'] = command[2]
+                        profile['max_new'] = int(command[command.index('--max-new') + 1])
+                        profile['no_flash_attn'] = not status.get('flash_requested', True)
+                    break
+        else:
+            profile.update({key: value for key, value in requested.items() if value is not None})
+
+    if profile['model'] != model or any(value is not None and profile[key] != value
+                                          for key, value in requested.items()):
+        raise ValueError('Resume with the original model, chunk length, token cap and flash setting')
+    replace_text(profile_path, json.dumps(profile, indent=2) + '\n')
+    return profile
+
+
+def process_link(folder, command, args):
+    profile = link_profile(folder, args)
+    command = [*command, '--max-new', str(profile['max_new'])]
+    if not profile['no_flash_attn']:
+        command.append('--flash-attn')
+    wav = folder / 'audio.wav'
+    if not wav.is_file():
+        saved = [path for path in folder.glob('source.*')
+                 if path.is_file() and path.name.count('.') == 1
+                 and path.suffix not in ('.part', '.ytdl')]
+        url = (folder / 'source-url.txt').read_text().strip()
+        source = saved[0] if len(saved) == 1 else download_audio(url, folder)
+        wav = convert_audio(source, folder)
+    with wave.open(str(wav), 'rb') as audio:
+        frames = audio.getnframes()
+    if not frames:
+        raise ValueError('The downloaded audio is empty')
+    limit = profile['chunk_seconds'] * SAMPLE_RATE
+    total = (frames + limit - 1) // limit
+    progress = folder / 'progress.json'
+    recorded = json.loads(progress.read_text())['completed'] if progress.is_file() else 0
     segments = []
-    for number, (clip, offset) in enumerate(chunks(wav, seconds), 1):
-        print(f'  Transcribing {clip.name} on HTP', file=sys.stderr, flush=True)
+    for number, (clip, offset) in enumerate(chunks(wav, profile['chunk_seconds']), 1):
+        print(f'  Processing {clip.name} on HTP', file=sys.stderr, flush=True)
         for segment in transcribe_chunk(clip, command):
             item = dict(segment)
             item['start'] = round(item['start'] + offset, 3)
@@ -117,10 +213,10 @@ def process_link(url, folder, command, seconds):
                 item['chunk'] = number
             item['id'] = f'seg_{len(segments) + 1:04}'
             segments.append(item)
-    (folder / 'transcript.json').write_text(json.dumps(segments, ensure_ascii=False, indent=2) + '\n')
-    text = [f'{timestamp(s["start"])} --> {timestamp(s["end"])} [{s["speaker"]}] {s["text"]}'
-            for s in segments]
-    (folder / 'transcript.txt').write_text('\n'.join(text) + '\n')
+        if number > recorded or number == total:
+            write_transcripts(folder, segments)
+            state = {'completed': number, 'total': total, 'complete': number == total}
+            replace_text(progress, json.dumps(state, indent=2) + '\n')
     print(folder / 'transcript.txt', flush=True)
 
 
@@ -131,13 +227,24 @@ def main():
     parser.add_argument('--runtime', type=Path, default=ROOT / '.cache/npu-runtime')
     parser.add_argument('--build', type=Path, default=ROOT / 'build')
     parser.add_argument('--output-dir', type=Path, default=ROOT / '.cache/link-transcripts')
-    parser.add_argument('--chunk-seconds', type=int, default=50, choices=range(1, 61), metavar='1..60')
-    parser.add_argument('--max-new', type=int, default=512, choices=range(1, 8193), metavar='1..8192')
-    parser.add_argument('--no-flash-attn', action='store_true', help='Use the F32-KV HTP decoder')
+    parser.add_argument('--resume', type=Path, help='Resume an existing batch or link directory')
+    parser.add_argument('--chunk-seconds', type=int, choices=range(1, 61), metavar='1..60')
+    parser.add_argument('--max-new', type=int, choices=range(1, 8193), metavar='1..8192')
+    parser.add_argument('--no-flash-attn', action='store_true', default=None, help='Use the F32-KV HTP decoder')
     args = parser.parse_args()
-    urls = args.urls or read_urls()
-    if not urls:
-        return 0
+    if args.resume:
+        if args.urls:
+            parser.error('Use --resume or supply URLs')
+        batch = args.resume.resolve()
+        folders = ([batch] if (batch / 'source-url.txt').is_file() else
+                   sorted(path for path in batch.glob('link-*') if (path / 'source-url.txt').is_file()))
+        if not folders:
+            parser.error('No saved links found in the resume directory')
+        urls = [(folder / 'source-url.txt').read_text().strip() for folder in folders]
+    else:
+        urls = args.urls or read_urls()
+        if not urls:
+            return 0
     for url in urls:
         try:
             parsed = urlsplit(url)
@@ -153,26 +260,38 @@ def main():
     if not (args.build / 'moss-transcribe').is_file() or not (args.runtime / 'manifest.json').is_file():
         parser.error('Build the Termux HTP CLI and prepare its runtime first')
 
-    output = args.output_dir.resolve()
-    output.mkdir(parents=True, exist_ok=True)
-    batch = Path(tempfile.mkdtemp(prefix='batch-', dir=output))
+    if not args.resume:
+        output = args.output_dir.resolve()
+        output.mkdir(parents=True, exist_ok=True)
+        batch = Path(tempfile.mkdtemp(prefix='batch-', dir=output))
+        folders = []
+        for number, url in enumerate(urls, 1):
+            folder = batch / f'link-{number:03}'
+            folder.mkdir()
+            (folder / 'source-url.txt').write_text(url + '\n')
+            folders.append(folder)
+
     print(f'Batch output: {batch}', file=sys.stderr, flush=True)
     command = [sys.executable, str(ROOT / 'tools/termux/run.py'),
                '--model', str(args.model), '--runtime', str(args.runtime),
-               '--build', str(args.build), '--device', 'htp', '--format', 'json',
-               '--max-new', str(args.max_new)]
-    if not args.no_flash_attn:
-        command.append('--flash-attn')
+               '--build', str(args.build), '--device', 'htp', '--format', 'json']
 
     failed = False
-    for number, url in enumerate(urls, 1):
-        folder = batch / f'link-{number:03}'
-        folder.mkdir()
-        print(f'Link {number}/{len(urls)}', file=sys.stderr, flush=True)
+    for number, folder in enumerate(folders, 1):
+        print(f'Link {number}/{len(folders)}', file=sys.stderr, flush=True)
         try:
-            process_link(url, folder, command, args.chunk_seconds)
+            with (folder / '.lock').open('a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as error:
+                    raise ValueError('Another transcription is using this link directory') from error
+                process_link(folder, command, args)
+        except KeyboardInterrupt:
+            print(f'Paused. Resume with --resume "{batch}"', file=sys.stderr)
+            return 130
         except (OSError, ValueError, wave.Error, subprocess.CalledProcessError) as error:
-            print(f'Link {number} failed: {error}. Logs: {folder}', file=sys.stderr)
+            print(f'Link {number} paused: {error}. Resume with --resume "{folder}"',
+                  file=sys.stderr)
             failed = True
     return int(failed)
 

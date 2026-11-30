@@ -82,10 +82,28 @@ The launcher downloads only an audio stream and uses the monitored HTP
 runner with flash attention. Use `--no-flash-attn` for F32-KV HTP.
 
 Each link gets a folder under `.cache/link-transcripts/` with
-`transcript.txt`, `transcript.json`, audio, and logs. Audio longer than
-50 seconds is transcribed in chunks with timestamps relative to the full
-recording. For split audio, labels such as `C002-S01` identify speakers within
-a chunk. `--chunk-seconds` and `--max-new` set the chunk length and token cap.
+`transcript.txt`, `transcript.json`, audio, and logs. The two transcript
+files are updated after each chunk, and `progress.json` marks completion.
+Keep Termux in the foreground while the HTP runner is active. If the run
+stops, reuse the batch or link directory printed by the launcher:
+
+```sh
+python tools/termux/transcribe_links.py --resume .cache/link-transcripts/batch-EXAMPLE
+```
+
+Completed chunks and downloaded audio are reused. New batches use
+60-second chunks to align with Whisper's 30-second windows and a
+640-token cap. `--chunk-seconds` and `--max-new` override those defaults.
+Timestamps are relative to the full recording. Labels such as
+`C002-S01` identify speakers within a chunk.
+
+`MTD_MEL_THREADS=4` runs the independent CPU mel frames in parallel.
+The default uses one mel worker. This setting applies to the mel stage
+before encoding and is independent of the HTP worker count. On the v79
+phone, the median for two 30-second test windows was 218 ms with one
+worker and 79 ms with four. The mel arrays and a 60-second HTP transcript
+matched the serial controls byte for byte. These timings cover mel
+computation alone.
 
 ## Build
 
