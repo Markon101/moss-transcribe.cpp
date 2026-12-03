@@ -72,7 +72,7 @@ The defaults are four CPU threads, four HVX workers, 256 generated
 tokens and a 180-second time limit. Use `MTD_THREADS`,
 `GGML_HEXAGON_NHVX`, `--max-new`, and `--timeout` as needed. A low
 token cap can intentionally truncate the transcript. The admission
-guard accounts for checkpoint size, predicted F32 KV, work buffers,
+guard accounts for checkpoint size, predicted KV memory, work buffers,
 and a memory reserve. It is an estimate for this phone class.
 
 Transcripts go to stdout and logs to stderr. The stderr header names
@@ -124,6 +124,36 @@ MTD_TIMING=1 MTD_MEL_THREADS=4 MTD_HTP_PACKED_PROJECTIONS=1 \
 `MTD_TIMING=1` also reports mel, Whisper, adaptor, decoder prefill,
 decode steps, token gather, and vocabulary projection with selection.
 Use a warm cache to compare decoder variants on identical embeddings.
+
+## Optimized link launcher
+
+The workspace's `transcribe-links.sh` passes `--optimized`,
+`--allow-background`, and `--no-ram-guard`. The equivalent options for
+a direct call are shown below.
+
+```sh
+python tools/termux/transcribe_links.py --optimized --allow-background --no-ram-guard \
+  --transcript-dir '/sdcard/Moss transcriptions'
+```
+
+The optimized profile uses HTP Whisper with flash attention,
+768-position projection tiles, 512-channel convolution tiles and
+approximate GELU. It also enables decoder flash attention, packed
+projections, fused SwiGLU, host gather and selection, and four mel
+workers. Audio embeddings are cached in `.cache/audio-embeddings` on
+builds with OpenSSL.
+
+The workspace wrapper exports completed TXT and JSON files to
+`/sdcard/Moss transcriptions`, with names based on video titles. It
+adds a numeric suffix when a different transcript already uses the
+same name. The local batch directory still holds audio, chunk state
+and logs. Use `--transcript-dir` to choose a different export directory.
+
+New links get these defaults. Saved links retain their encoder and
+decoder settings so a resumed transcript uses the same numerical
+profile. The RAM bypass skips the admission threshold and low-memory
+stop on every chunk. Memory telemetry and the timeout remain active.
+Pass `--ram-guard` to restore admission and runtime memory checks.
 
 ## Performance and device summaries
 

@@ -69,6 +69,8 @@ std::string audio_cache_path(const std::vector<float>& pcm, const std::string& m
         const char* value = std::getenv(env);
         key += std::string("/") + env + "=" + (value ? value : "");
     }
+    const char* activation = std::getenv("MTD_HTP_FAST_GELU");
+    if (activation && std::string(activation) == "1") key += "/fast-gelu";
     return (std::filesystem::path(dir) / (hex(digest(key.data(), key.size())) + ".emb")).string();
 }
 

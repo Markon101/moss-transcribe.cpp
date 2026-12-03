@@ -158,6 +158,54 @@ within equal-count chunks shifted by up to 40 ms. This compares two
 outputs on one English recording. The default projection path remains
 the reference for byte-level comparisons.
 
+## Removing the Whisper GELU fallback
+
+Whisper normally applies `GELU_ERF` in both convolutions and each
+transformer block. The matched Hexagon runtime sends that operator to
+CPU. An isolated 4,096-by-1,500 F32 graph with accelerator work on both
+sides took 37.85 and 38.52 ms in the two reference arms. Replacing it
+with the supported approximate `GELU` kept the graph in one HTP split
+and took 5.94 ms. The sampled maximum absolute error at the graph
+output was 0.000237. That error describes the isolated activation graph.
+
+Set `MTD_HTP_FAST_GELU=1` with `--encoder htp` to select the approximate
+kernel. This switch is opt-in, isolates the audio cache key, and is
+retained in link batches for resume. A short placement run measured
+two remaining CPU encoder operations, four scheduler splits, and all
+291 matrix multiplications plus 24 attention operations on HTP.
+
+| Audio | Reference Whisper time | Approximate Whisper time | Reference wall | Approximate wall |
+| --- | ---: | ---: | ---: | ---: |
+| 44 s bundled fixture | 3.74 / 4.01 s | 2.45 s | 11.63 / 11.63 s | 10.62 s |
+| 60 s recording segment | 4.02 s | 2.47 s | 16.69 s | 15.68 s |
+
+The two fixtures produced byte-identical JSON with and without the
+switch. Those arms disabled placement and DSP profiling. Every sample
+was foreground with CPUs 0–7 allowed. They used four CPU threads, four
+mel workers, four HVX workers, both encoder tiles, packed decoder
+projections, decoder flash attention, and host gather and selection.
+The 60 s timed pair has one observation per arm.
+
+A component check used 32,768 real Q8 vocabulary rows and deterministic
+hidden inputs. Median projection and selection time was 0.72 / 0.76 ms
+for the four-thread CPU bracket and 0.635 ms in the CPU repacked arm,
+with all 180 top-token selections matching. The two sharded HTP arms
+took 0.65–0.68 ms and each differed on one top-token selection. The
+OpenCL arm took 0.78 ms. A follow-up using the full 151,936-row
+vocabulary measured 3.22 / 3.21 ms for the four-thread CPU bracket and
+2.81 ms for CPU repack, with all 180 top-token selections matching.
+On the 60 s recording segment, decode steps took 9.1 s and the CPU
+head took 2.2 s with the GELU switch.
+
+The fast GELU stack processed all 12 chunks of the 683.53 s recording
+in 182.21 s of summed child wall time at RTF 0.267 and 3.75x. All 360
+samples were foreground. Compared with the earlier tiled transcript,
+seven chunks were byte-identical and all 2,361 normalized words and
+speaker labels matched at word level. Segment count went from 154 to
+160. Matched boundaries within equal-count chunks shifted by up to
+10 ms. This is a sustained functional comparison. The two runs used
+different operating conditions.
+
 ## Where further work can transfer
 
 - Profile the vocabulary projection on each backend. As encoder time

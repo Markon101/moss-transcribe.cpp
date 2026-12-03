@@ -5,6 +5,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -19,7 +20,16 @@ ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_RATE = 16000
 DEFAULT_CHUNK_SECONDS = 60
 DEFAULT_MAX_NEW = 640
-ENCODER_TUNING = {'MTD_HTP_TILE': 'encoder_tile', 'MTD_HTP_CONV_TILE': 'conv_tile'}
+ENCODER_TUNING = {
+    'MTD_HTP_TILE': 'encoder_tile',
+    'MTD_HTP_CONV_TILE': 'conv_tile',
+    'MTD_HTP_FAST_GELU': 'encoder_fast_gelu',
+}
+OPTIMIZED_ENCODER_TUNING = {
+    'MTD_HTP_TILE': '768',
+    'MTD_HTP_CONV_TILE': '512',
+    'MTD_HTP_FAST_GELU': '1',
+}
 DECODER_SWITCHES = {
     'MTD_HTP_PACKED_PROJECTIONS': 'packed_projections_requested',
     'MTD_HTP_HOST_ARGMAX': 'host_argmax_requested',
@@ -40,20 +50,36 @@ def read_urls():
     return urls
 
 
-def download_audio(url, folder):
+def yt_dlp_json(url, log_path, options):
     command = ['yt-dlp', '--ignore-config', '--no-playlist', '--playlist-items', '1', '--no-progress',
                '--socket-timeout', '20', '--retries', '2', '--fragment-retries', '2',
-               '--format', 'bestaudio', '--output', str(folder / 'source.%(ext)s'),
-               '--print', 'after_move:filepath', '--', url]
-    with (folder / 'download.log').open('w') as log:
+               *options, '--', url]
+    with log_path.open('w') as log:
         result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=log, text=True, check=True)
-    files = result.stdout.splitlines()
-    if len(files) != 1:
+                                stderr=log, text=True, encoding='utf-8', check=True)
+    return json.loads(result.stdout)
+
+
+def save_title(folder, title):
+    if not isinstance(title, str) or not title.strip():
+        raise ValueError('YouTube did not provide a video title')
+    title = title.strip()
+    replace_text(folder / 'video-title.txt', title + '\n')
+    return title
+
+
+def download_audio(url, folder):
+    data = yt_dlp_json(url, folder / 'download.log', [
+        '--format', 'bestaudio', '--output', str(folder / 'source.%(ext)s'),
+        '--print', 'after_move:{"path":%(filepath)j,"title":%(title)j}',
+    ])
+    if not isinstance(data, dict) or not isinstance(data.get('path'), str):
         raise ValueError('expected one audio file from the URL')
-    source = Path(files[0]).resolve()
+    source = Path(data['path']).resolve()
     if source.parent != folder or not source.is_file():
         raise ValueError('downloaded audio is missing from the output folder')
+    if isinstance(data.get('title'), str) and data['title'].strip():
+        save_title(folder, data['title'])
     return source
 
 
@@ -153,7 +179,7 @@ def timestamp(seconds):
 
 def replace_text(path, text):
     temporary = path.with_suffix(path.suffix + '.partial')
-    temporary.write_text(text)
+    temporary.write_text(text, encoding='utf-8')
     temporary.replace(path)
 
 
@@ -162,6 +188,54 @@ def write_transcripts(folder, segments):
     text = [f'{timestamp(s["start"])} --> {timestamp(s["end"])} [{s["speaker"]}] {s["text"]}'
             for s in segments]
     replace_text(folder / 'transcript.txt', '\n'.join(text) + '\n')
+
+
+def export_transcripts(folder, destination):
+    title_path = folder / 'video-title.txt'
+    if title_path.is_file():
+        title = title_path.read_text(encoding='utf-8').strip()
+    else:
+        # Older batches saved the URL and audio but no video metadata.
+        url = (folder / 'source-url.txt').read_text().strip()
+        title = save_title(folder, yt_dlp_json(url, folder / 'title.log', [
+            '--skip-download', '--print', '%(title)j',
+        ]))
+
+    stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', title)
+    stem = ' '.join(stem.split()).strip(' .')
+    stem = stem.encode('utf-8', errors='replace')[:220].decode('utf-8', errors='ignore').rstrip(' .')
+    stem = stem or 'Transcript'
+    payloads = {suffix: (folder / f'transcript.{suffix}').read_bytes() for suffix in ('txt', 'json')}
+    destination.mkdir(parents=True, exist_ok=True)
+
+    # Serialize name selection for concurrent batches from this checkout.
+    lock_path = ROOT / '.cache/transcript-export.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        number = 1
+        while True:
+            name = stem if number == 1 else f'{stem} ({number})'
+            paths = {suffix: destination / f'{name}.{suffix}' for suffix in payloads}
+            if all(not path.is_symlink() and (not path.exists() or
+                   (path.is_file() and path.stat().st_size == len(payloads[suffix]) and
+                    path.read_bytes() == payloads[suffix]))
+                   for suffix, path in paths.items()):
+                break
+            number += 1
+
+        for suffix, path in paths.items():
+            if path.exists():
+                continue
+            with tempfile.NamedTemporaryFile(dir=destination, prefix='.moss-', delete=False) as file:
+                temporary = Path(file.name)
+                try:
+                    file.write(payloads[suffix])
+                    file.close()
+                    temporary.replace(path)
+                finally:
+                    temporary.unlink(missing_ok=True)
+    return paths['txt']
 
 
 def first_chunk_status(folder):
@@ -191,9 +265,10 @@ def link_profile(folder, args):
                           for name in DECODER_SWITCHES if name in os.environ}
     requested_tiles = {name: os.environ[name] or '0'
                        for name in ENCODER_TUNING if name in os.environ}
+    optimized = False
     if profile_path.is_file():
         profile = json.loads(profile_path.read_text())
-        has_settings = 'decoder_switches' in profile and 'encoder_tuning' in profile
+        has_settings = 'decoder_switches' in profile and ENCODER_TUNING.keys() <= profile.get('encoder_tuning', {}).keys()
         status = None if has_settings else first_chunk_status(folder)
     else:
         status = first_chunk_status(folder)
@@ -215,20 +290,26 @@ def link_profile(folder, args):
                 profile['encoder'] = status.get('encoder', 'cpu')
                 profile['encoder_flash'] = status.get('encoder_flash_requested', False)
         else:
+            optimized = args.optimized
+            if optimized:
+                profile.update(encoder='htp', encoder_flash=args.encoder != 'cpu')
             profile.update({key: value for key, value in requested.items() if value is not None})
 
-    defaults = {name: (requested_switches.get(name, False) if status is None
+    defaults = {name: (requested_switches.get(name, optimized) if status is None
                        else status.get(key, False))
                 for name, key in DECODER_SWITCHES.items()}
     switches = profile.setdefault('decoder_switches', defaults)
     if any(switches[name] != value for name, value in requested_switches.items()):
         raise ValueError('Resume with the original decoder switches')
-    tile_defaults = {name: (requested_tiles.get(name, '0') if status is None
+    encoder_defaults = OPTIMIZED_ENCODER_TUNING if optimized else {}
+    tile_defaults = {name: (requested_tiles.get(name, encoder_defaults.get(name, '0')) if status is None
                             else status.get(key) or '0')
                      for name, key in ENCODER_TUNING.items()}
-    tiles = profile.setdefault('encoder_tuning', tile_defaults)
-    if any(tiles.get(name, '0') != value for name, value in requested_tiles.items()):
-        raise ValueError('Resume with the original encoder tiles')
+    tuning = profile.setdefault('encoder_tuning', {})
+    for name, default in tile_defaults.items():
+        tuning.setdefault(name, default)
+    if any(tuning[name] != value for name, value in requested_tiles.items()):
+        raise ValueError('Resume with the original encoder settings')
     profile.setdefault('encoder', 'cpu')
     profile.setdefault('encoder_flash', False)
     if profile['model'] != model or any(value is not None and profile[key] != value
@@ -246,6 +327,9 @@ def process_link(folder, command, args, completed):
     if not profile['no_flash_attn']:
         command.append('--flash-attn')
     env = os.environ.copy()
+    if args.optimized:
+        env.setdefault('MTD_MEL_THREADS', '4')
+        env.setdefault('MTD_AUDIO_CACHE_DIR', str(ROOT / '.cache/audio-embeddings'))
     env.update({name: '1' if enabled else '0' for name, enabled in profile['decoder_switches'].items()})
     env.update(profile['encoder_tuning'])
     wav = folder / 'audio.wav'
@@ -281,7 +365,10 @@ def process_link(folder, command, args, completed):
             write_transcripts(folder, segments)
             state = {'completed': number, 'total': total, 'complete': number == total}
             replace_text(progress, json.dumps(state, indent=2) + '\n')
-    print(folder / 'transcript.txt', flush=True)
+    transcript = folder / 'transcript.txt'
+    if args.transcript_dir is not None:
+        transcript = export_transcripts(folder, args.transcript_dir)
+    print(transcript, flush=True)
 
 
 def main():
@@ -291,6 +378,7 @@ def main():
     parser.add_argument('--runtime', type=Path, default=ROOT / '.cache/npu-runtime')
     parser.add_argument('--build', type=Path, default=ROOT / 'build')
     parser.add_argument('--output-dir', type=Path, default=ROOT / '.cache/link-transcripts')
+    parser.add_argument('--transcript-dir', type=Path, help='Export completed text and JSON by video title')
     parser.add_argument('--resume', type=Path, help='Resume an existing batch or link directory')
     parser.add_argument('--chunk-seconds', type=int, choices=range(1, 61), metavar='1..60')
     parser.add_argument('--max-new', type=int, choices=range(1, 8193), metavar='1..8192')
@@ -298,7 +386,10 @@ def main():
     parser.add_argument('--encoder', choices=['cpu', 'htp'], help='Whisper placement')
     parser.add_argument('--encoder-flash-attn', action='store_true', default=None,
                         help='Use fused Whisper attention')
-    parser.add_argument('--allow-background', action='store_true')
+    parser.add_argument('--optimized', action='store_true', help='Enable the optimized HTP profile for new links')
+    parser.add_argument('--allow-background', action='store_true', help='Continue across Android scheduling groups')
+    parser.add_argument('--ram-guard', action=argparse.BooleanOptionalAction, default=True,
+                        help='Check available RAM at launch and during inference')
     parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
     parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
     parser.add_argument('--min-available-mib', type=int)
@@ -349,6 +440,8 @@ def main():
 
     if args.allow_background:
         command.append('--allow-background')
+    if not args.ram_guard:
+        command.append('--no-ram-guard')
     if args.live_stats:
         command.append('--live-stats')
     if args.htp_profile:

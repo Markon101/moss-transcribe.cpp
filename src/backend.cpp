@@ -218,8 +218,8 @@ bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inpu
         return false;
     }
     if (set_inputs) set_inputs();
+    // The synchronous scheduler API waits for all its backends before it returns.
     const auto status = ggml_backend_sched_graph_compute(g_sched, graph);
-    ggml_backend_sched_synchronize(g_sched);
     if (const char* path = std::getenv("MTD_PLACEMENT_TRACE")) {
         FILE* fp = std::fopen(path, "a");
         if (!fp) { MT_LOGE("backend: cannot write placement trace"); return false; }

@@ -116,7 +116,7 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                     stop_reason = 'timeout'
                 elif not allow_background and not sample['foreground']:
                     stop_reason = 'lost foreground'
-                elif sample['MemAvailable'] < floor:
+                elif floor is not None and sample['MemAvailable'] < floor:
                     stop_reason = 'memory floor'
                 if stop_reason:
                     print(f'Stopping MOSS: {stop_reason}', file=sys.stderr)
@@ -141,7 +141,8 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                       'encoder_flash_requested': env.get('MTD_ENCODER_FLASH_ATTN') == '1',
                       'child_exit': code,
                       'stop_reason': stop_reason, 'wall_s': time.monotonic() - start,
-                      'admission_mib': minimum}
+                      'admission_mib': minimum,
+                      'ram_guard': floor is not None}
             if htp_profile:
                 batches, total_us, clock_cycles, clock_us = 0, 0, 0, 0
                 with profile_path.open() as profile:
@@ -169,7 +170,8 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                           hvx_workers=env.get('GGML_HEXAGON_NHVX'), opbatch=env.get('GGML_HEXAGON_OPBATCH'),
                           htp_vmem_mib=env.get('GGML_HEXAGON_VMEM'),
                           cpu_threads=env.get('MTD_THREADS'), mel_threads=env.get('MTD_MEL_THREADS'),
-                          encoder_tile=env.get('MTD_HTP_TILE'), conv_tile=env.get('MTD_HTP_CONV_TILE'))
+                          encoder_tile=env.get('MTD_HTP_TILE'), conv_tile=env.get('MTD_HTP_CONV_TILE'),
+                          encoder_fast_gelu=env.get('MTD_HTP_FAST_GELU'))
             if duration > 0 and code == 0 and not stop_reason:
                 wall = status['wall_s']
                 status.update(audio_s=duration, rtf=wall/duration, speed_x=duration/wall)
@@ -209,6 +211,8 @@ def main():
     parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
     parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
     parser.add_argument('--min-available-mib', type=int, help='Override the estimated launch headroom')
+    parser.add_argument('--ram-guard', action=argparse.BooleanOptionalAction, default=True,
+                        help='Check available RAM at launch and during inference')
     args = parser.parse_args()
     if args.min_available_mib is not None and args.min_available_mib < 1:
         parser.error('--min-available-mib must be positive')
@@ -249,11 +253,14 @@ def main():
                    '--max-new', str(args.max_new), '--format', args.format]
     if not args.allow_background and not foreground():
         raise SystemExit('Put Termux in the foreground before starting MOSS')
-    if args.min_available_mib is not None:
-        minimum = max(floor, args.min_available_mib)
-    available = memory()['MemAvailable']
-    if available < minimum:
-        raise SystemExit(f'Need {minimum:.0f} MiB available, have {available:.0f} MiB')
+    if args.ram_guard:
+        if args.min_available_mib is not None:
+            minimum = max(floor, args.min_available_mib)
+        available = memory()['MemAvailable']
+        if available < minimum:
+            raise SystemExit(f'Need {minimum:.0f} MiB available, have {available:.0f} MiB')
+    else:
+        minimum = floor = None
 
     stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
     record = ROOT / '.cache' / 'runs' / stamp

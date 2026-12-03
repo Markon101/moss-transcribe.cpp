@@ -103,16 +103,26 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     ggml_set_input(mel_in);
 
     const bool htp = htp_enabled() && !htp_cpu_encoder();
+    const char* activation_setting = std::getenv("MTD_HTP_FAST_GELU");
+    const bool fast_gelu = htp && activation_setting && std::strcmp(activation_setting, "1") == 0;
+    const auto activate = [&](ggml_tensor* input) {
+        if (fast_gelu) {
+            auto* approximate = ggml_gelu(ctx, input);
+            if (ggml_backend_supports_op(backend(), approximate)) return approximate;
+        }
+        return ggml_gelu_erf(ctx, input);
+    };
+    if (fast_gelu) MT_LOGI("Whisper: approximate GELU requested on HTP");
     const char* conv_setting = std::getenv("MTD_HTP_CONV_TILE");
     const long conv_tile = htp && conv_setting ? std::strtol(conv_setting, nullptr, 10) : 0;
 
     // conv stem: conv1 (stride 1) -> +bias -> gelu_erf; conv2 (stride 2) -> +bias -> gelu_erf.
     ggml_tensor* cur = conv1d_ph_f32(ctx, conv1_w_, mel_in, 1, 1);     // [n_frames, d]
     cur = ggml_add(ctx, cur, ggml_reshape_2d(ctx, conv1_b_, 1, d));
-    cur = ggml_gelu_erf(ctx, cur);
+    cur = activate(cur);
     cur = conv1d_ph_f32(ctx, conv2_w_, cur, 2, 1, conv_tile);                     // [1500, d]
     cur = ggml_add(ctx, cur, ggml_reshape_2d(ctx, conv2_b_, 1, d));
-    cur = ggml_gelu_erf(ctx, cur);
+    cur = activate(cur);
 
     const int T = (int)cur->ne[0];  // 1500
 
@@ -178,7 +188,7 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
         ggml_tensor* res2 = cur;
         x = layer_norm(ctx, cur, L.ffn_ln_w, L.ffn_ln_b, 1e-5f);
         x = project(L.fc1_w, L.fc1_b, x);
-        x = ggml_gelu_erf(ctx, x);
+        x = activate(x);
         x = project(L.fc2_w, L.fc2_b, x);
         cur = ggml_add(ctx, res2, x);
     }
