@@ -140,7 +140,8 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     const char* tile_setting = std::getenv("MTD_HTP_TILE");
     const long tile = htp && tile_setting ? std::strtol(tile_setting, nullptr, 10) : 0;
     const auto project = [&](ggml_tensor* weight, ggml_tensor* bias, ggml_tensor* input) {
-        if (weight->type != GGML_TYPE_Q8_0 || weight->ne[0] % 128 ||
+        if ((weight->type != GGML_TYPE_Q8_0 && weight->type != GGML_TYPE_Q4_0) ||
+            weight->ne[0] % 128 ||
             weight->ne[1] > 16384 || tile < 256 || tile > 1024 || T <= tile) {
             return linear(ctx, weight, bias, input);
         }

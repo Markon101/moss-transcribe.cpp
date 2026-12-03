@@ -2,6 +2,7 @@
 """Download audio-only links and transcribe them with the Termux HTP runner."""
 import argparse
 import fcntl
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -121,19 +122,31 @@ def chunks(wav, seconds):
             yield name, start / SAMPLE_RATE
 
 
-def transcribe_chunk(wav, command, env, completed):
-    result = wav.with_suffix('.json')
-    try:
-        rows = json.loads(result.read_text())
+def transcribe_chunks(wavs, command, env, completed):
+    results = []
+    for wav in wavs:
+        result = wav.with_suffix('.json')
+        try:
+            rows = json.loads(result.read_text())
+        except (FileNotFoundError, ValueError):
+            rows = None
         if isinstance(rows, list):
             print(f'  Reusing {result.name}', file=sys.stderr, flush=True)
-            return rows
-    except (FileNotFoundError, ValueError):
-        pass
-    temporary = result.with_suffix('.partial.json')
-    log_path = wav.with_suffix('.log')
+            results.append(rows)
+        else:
+            results.append(None)
+
+    pending = [i for i, rows in enumerate(results) if rows is None]
+    if not pending:
+        return results
+    first = wavs[pending[0]]
+    temporary = first.with_suffix('.partial.json')
+    log_path = first.with_suffix('.log')
+    run_command = [*command, str(first)]
+    if len(pending) == 2:
+        run_command.extend(['--pair-with', str(wavs[pending[1]])])
     with temporary.open('w') as output, log_path.open('a') as log:
-        with subprocess.Popen([*command, str(wav)], stdin=subprocess.DEVNULL,
+        with subprocess.Popen(run_command, stdin=subprocess.DEVNULL,
                               stdout=output, stderr=subprocess.PIPE, text=True, env=env) as process:
             try:
                 record = None
@@ -156,10 +169,19 @@ def transcribe_chunk(wav, command, env, completed):
                 raise
     if code:
         raise ValueError(f'HTP exited with status {code}. {detail} Log: {log_path}')
-    rows = json.loads(temporary.read_text())
-    if not isinstance(rows, list):
-        raise ValueError(f'Invalid transcript for {wav.name}')
-    temporary.replace(result)
+    payload = json.loads(temporary.read_text())
+    rows_by_clip = [payload] if len(pending) == 1 else payload
+    if (not isinstance(rows_by_clip, list) or len(rows_by_clip) != len(pending)
+            or not all(isinstance(rows, list) for rows in rows_by_clip)):
+        raise ValueError(f'Invalid transcript for {first.name}')
+    for index, rows in zip(pending, rows_by_clip):
+        target = wavs[index].with_suffix('.json')
+        if len(pending) == 1:
+            temporary.replace(target)
+        else:
+            replace_text(target, json.dumps(rows, ensure_ascii=False, indent=2) + '\n')
+        results[index] = rows
+    temporary.unlink(missing_ok=True)
     if record:
         try:
             status = json.loads((record / 'status.json').read_text())
@@ -167,7 +189,7 @@ def transcribe_chunk(wav, command, env, completed):
                 completed.append(status)
         except (OSError, ValueError) as error:
             print(f'Run summary unavailable: {error}', file=sys.stderr)
-    return rows
+    return results
 
 
 def timestamp(seconds):
@@ -260,7 +282,7 @@ def link_profile(folder, args):
         encoder_flash = os.environ['MTD_ENCODER_FLASH_ATTN'] == '1'
     requested = {'chunk_seconds': args.chunk_seconds, 'max_new': args.max_new,
                  'no_flash_attn': args.no_flash_attn, 'encoder': args.encoder,
-                 'encoder_flash': encoder_flash}
+                 'encoder_flash': encoder_flash, 'batch_size': args.batch_size}
     requested_switches = {name: os.environ[name] == '1'
                           for name in DECODER_SWITCHES if name in os.environ}
     requested_tiles = {name: os.environ[name] or '0'
@@ -289,6 +311,7 @@ def link_profile(folder, args):
                 profile['no_flash_attn'] = not status.get('flash_requested', True)
                 profile['encoder'] = status.get('encoder', 'cpu')
                 profile['encoder_flash'] = status.get('encoder_flash_requested', False)
+                profile['batch_size'] = 2 if '--pair-with' in command else 1
         else:
             optimized = args.optimized
             if optimized:
@@ -312,9 +335,12 @@ def link_profile(folder, args):
         raise ValueError('Resume with the original encoder settings')
     profile.setdefault('encoder', 'cpu')
     profile.setdefault('encoder_flash', False)
+    profile.setdefault('batch_size', 1)
+    if profile['batch_size'] not in (1, 2):
+        raise ValueError('Saved batch size must be 1 or 2')
     if profile['model'] != model or any(value is not None and profile[key] != value
                                           for key, value in requested.items()):
-        raise ValueError('Resume with the original model, chunk length, token cap and attention settings')
+        raise ValueError('Resume with the original model, chunk length, token cap, attention settings and batch size')
     replace_text(profile_path, json.dumps(profile, indent=2) + '\n')
     return profile
 
@@ -326,6 +352,8 @@ def process_link(folder, command, args, completed):
         command.append('--encoder-flash-attn')
     if not profile['no_flash_attn']:
         command.append('--flash-attn')
+    if profile['batch_size'] == 2 and profile['no_flash_attn']:
+        raise ValueError('Two-chunk batching requires HTP decoder flash attention')
     env = os.environ.copy()
     if args.optimized:
         env.setdefault('MTD_MEL_THREADS', '4')
@@ -349,22 +377,27 @@ def process_link(folder, command, args, completed):
     progress = folder / 'progress.json'
     recorded = json.loads(progress.read_text())['completed'] if progress.is_file() else 0
     segments = []
-    for number, (clip, offset) in enumerate(chunks(wav, profile['chunk_seconds']), 1):
-        print(f'  Processing {clip.name} on HTP', file=sys.stderr, flush=True)
-        for segment in transcribe_chunk(clip, command, env, completed):
-            item = dict(segment)
-            item['start'] = round(item['start'] + offset, 3)
-            item['end'] = round(item['end'] + offset, 3)
-            if clip != wav:
-                # Speaker IDs are local to each independent transcription.
-                item['speaker'] = f'C{number:03}-{item["speaker"]}'
-                item['chunk'] = number
-            item['id'] = f'seg_{len(segments) + 1:04}'
-            segments.append(item)
-        if number > recorded or number == total:
-            write_transcripts(folder, segments)
-            state = {'completed': number, 'total': total, 'complete': number == total}
-            replace_text(progress, json.dumps(state, indent=2) + '\n')
+    indexed = enumerate(chunks(wav, profile['chunk_seconds']), 1)
+    while group := list(islice(indexed, profile['batch_size'])):
+        wavs = [clip for _, (clip, _) in group]
+        names = ', '.join(clip.name for clip in wavs)
+        print(f'  Processing {names} on HTP', file=sys.stderr, flush=True)
+        results = transcribe_chunks(wavs, command, env, completed)
+        for (number, (clip, offset)), rows in zip(group, results):
+            for segment in rows:
+                item = dict(segment)
+                item['start'] = round(item['start'] + offset, 3)
+                item['end'] = round(item['end'] + offset, 3)
+                if clip != wav:
+                    # Speaker IDs are local to each independent transcription.
+                    item['speaker'] = f'C{number:03}-{item["speaker"]}'
+                    item['chunk'] = number
+                item['id'] = f'seg_{len(segments) + 1:04}'
+                segments.append(item)
+            if number > recorded or number == total:
+                write_transcripts(folder, segments)
+                state = {'completed': number, 'total': total, 'complete': number == total}
+                replace_text(progress, json.dumps(state, indent=2) + '\n')
     transcript = folder / 'transcript.txt'
     if args.transcript_dir is not None:
         transcript = export_transcripts(folder, args.transcript_dir)
@@ -381,6 +414,7 @@ def main():
     parser.add_argument('--transcript-dir', type=Path, help='Export completed text and JSON by video title')
     parser.add_argument('--resume', type=Path, help='Resume an existing batch or link directory')
     parser.add_argument('--chunk-seconds', type=int, choices=range(1, 61), metavar='1..60')
+    parser.add_argument('--batch-size', type=int, choices=(1, 2), help='Decode up to two independent chunks together')
     parser.add_argument('--max-new', type=int, choices=range(1, 8193), metavar='1..8192')
     parser.add_argument('--no-flash-attn', action='store_true', default=None, help='Use the F32-KV HTP decoder')
     parser.add_argument('--encoder', choices=['cpu', 'htp'], help='Whisper placement')

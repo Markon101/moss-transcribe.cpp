@@ -96,14 +96,17 @@ void Qwen3Decoder::reset() {
 }
 
 bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
-                       std::vector<float>* out_hidden, bool last_only) {
+                       std::vector<float>* out_hidden, bool last_only, Qwen3Decoder* other) {
     const int L    = hp_.n_layers;
     const int H    = hp_.hidden;
     const int past = past_len_;
-    const int kv   = past + T;
+    const int kv   = past + (other ? 1 : T);
 
     if (embeds.size() < (size_t)H * T) { MT_LOGE("Qwen3Decoder: embeds too small"); return false; }
-    if (past + T > max_seq_) { MT_LOGE("Qwen3Decoder: sequence exceeds max_seq"); return false; }
+    if (kv > max_seq_ || (other && other->past_len_ >= other->max_seq_)) {
+        MT_LOGE("Qwen3Decoder: sequence exceeds max_seq");
+        return false;
+    }
 
     auto cctx = make_ctx_buf(scratch_.data(), scratch_.size(), /*no_alloc=*/true);
     struct ggml_context* ctx = cctx.get();
@@ -115,7 +118,7 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
     // Causal mask only needed when T>1 (prefill). For a T=1 decode step every
     // cached key is causally valid, so mask=null (no bias).
     struct ggml_tensor* mask = nullptr;
-    if (T > 1) {
+    if (T > 1 && !other) {
         const auto type = hp_.use_flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
         mask = ggml_new_tensor_2d(ctx, type, kv, T);  // ne0=key, ne1=query
         ggml_set_input(mask);
@@ -125,8 +128,11 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
 
     struct ggml_tensor* h = x;
     for (int l = 0; l < L; ++l) {
+        Qwen3KVSlot second{};
+        if (other) second = {other->k_cache_[l], other->v_cache_[l], other->past_len_};
         auto lo = qwen3_layer_forward(ctx, h, pos, mask, /*k_past=*/nullptr, /*v_past=*/nullptr,
-                                      layers_[l], hp_, gf, k_cache_[l], v_cache_[l], past);
+                                      layers_[l], hp_, gf, k_cache_[l], v_cache_[l], past,
+                                      other ? &second : nullptr);
         h = lo.y;
     }
 
@@ -145,6 +151,7 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
 
         std::vector<int32_t> p(T);
         for (int i = 0; i < T; ++i) p[i] = past + i;
+        if (other) p[1] = other->past_len_;
         ggml_backend_tensor_set(pos, p.data(), 0, (size_t)T * sizeof(int32_t));
 
         if (mask) {
@@ -165,8 +172,10 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
 
     if (!compute_graph_with_inputs(gf, set_inputs)) return false;
 
+    if (!read_tensor_f32(y, out_hidden)) return false;
     past_len_ = kv;
-    return read_tensor_f32(y, out_hidden);
+    if (other) ++other->past_len_;
+    return true;
 }
 
 bool Qwen3Decoder::prefill(const std::vector<float>& embeds, int S,
@@ -184,6 +193,16 @@ bool Qwen3Decoder::prefill_last(const std::vector<float>& embeds, int S,
 std::vector<float> Qwen3Decoder::decode_one(const std::vector<float>& embed) {
     std::vector<float> hidden;
     if (!run(embed, 1, &hidden)) hidden.clear();
+    return hidden;
+}
+
+std::vector<float> Qwen3Decoder::decode_pair(Qwen3Decoder& other, const std::vector<float>& embeds) {
+    std::vector<float> hidden;
+    if (&other == this || !m_ || m_ != other.m_ || !hp_.use_flash_attn || !other.hp_.use_flash_attn) {
+        MT_LOGE("Qwen3Decoder: paired decoding requires two histories on the same HTP flash model");
+        return hidden;
+    }
+    if (!run(embeds, 2, &hidden, false, &other)) hidden.clear();
     return hidden;
 }
 
@@ -214,10 +233,14 @@ int32_t Qwen3Decoder::greedy_token_from_hidden(const std::vector<float>& hidden_
     return logits.empty() ? -1 : first_max(logits.data(), logits.size());
 }
 
+bool Qwen3Decoder::greedy_pair_from_hidden(const std::vector<float>& hidden_rows, int32_t* selected) {
+    return project_logits(hidden_rows, nullptr, selected, 2);
+}
+
 bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vector<float>* all,
-                                 int32_t* selected) {
+                                 int32_t* selected, int rows) {
     const int H = hp_.hidden;
-    if ((int)hidden_row.size() < H || !token_embd_) return false;
+    if (hidden_row.size() < static_cast<size_t>(H) * rows || !token_embd_) return false;
 
     // token_embd_ ne=[hidden, vocab]; mul_mat with [hidden,1] -> [vocab,1].
     size_t buf_sz = ggml_tensor_overhead() * 8 + ggml_graph_overhead() + (1u << 16);
@@ -225,7 +248,7 @@ bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vec
     auto cctx = make_ctx_buf(buf.data(), buf.size(), /*no_alloc=*/true);
     struct ggml_context* ctx = cctx.get();
 
-    struct ggml_tensor* hin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, 1);
+    struct ggml_tensor* hin = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, rows);
     ggml_set_input(hin);
     struct ggml_tensor* logits = ggml_mul_mat(ctx, token_embd_, hin);
     ggml_mul_mat_set_prec(logits, GGML_PREC_F32);
@@ -235,13 +258,16 @@ bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vec
     ggml_build_forward_expand(gf, logits);
 
     auto set_inputs = [&]() {
-        ggml_backend_tensor_set(hin, hidden_row.data(), 0, (size_t)H * sizeof(float));
+        ggml_backend_tensor_set(hin, hidden_row.data(), 0, ggml_nbytes(hin));
     };
     const auto target = htp_enabled() ? GraphTarget::Host : GraphTarget::Primary;
     if (!compute_graph_with_inputs(gf, set_inputs, target)) return false;
     if (selected) {
-        if (!ggml_backend_buffer_is_host(logits->buffer)) return false;
-        *selected = first_max(static_cast<const float*>(logits->data), ggml_nelements(logits));
+        if (!ggml_backend_buffer_is_host(logits->buffer) || !ggml_is_contiguous(logits)) return false;
+        const auto* data = static_cast<const float*>(logits->data);
+        for (int i = 0; i < rows; ++i) {
+            selected[i] = first_max(data + i * logits->ne[0], logits->ne[0]);
+        }
         return true;
     }
     return read_tensor_f32(logits, all);

@@ -47,3 +47,5 @@ mt_add_test(test_subtitle_postprocess)
 mt_add_test(test_subtitle_export)
 
 mt_add_test(test_tiled_matmul)
+
+mt_add_test(test_qwen3_pair)

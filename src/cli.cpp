@@ -35,23 +35,34 @@ static int cmd_transcribe(int argc, char** argv) {
     if (argc < 4) {
         std::fprintf(stderr,
             "usage: moss-transcribe transcribe <model.gguf> <audio.wav> "
-            "[--max-new N] [--format text|srt|ass|json]\n");
+            "[--max-new N] [--format text|srt|ass|json] [--pair-with second.wav]\n");
         return 2;
     }
     const char* gguf = argv[2];
     const char* wav  = argv[3];
     int max_new = -1;  // resolved from config below if not overridden
     std::string format = "text";
+    const char* second = nullptr;
     for (int i = 4; i < argc; ++i) {
         if (std::strcmp(argv[i], "--max-new") == 0 && i + 1 < argc) {
             max_new = std::atoi(argv[++i]);
         } else if (std::strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
             format = argv[++i];
+        } else if (std::strcmp(argv[i], "--pair-with") == 0) {
+            if (i + 1 == argc) {
+                std::fprintf(stderr, "--pair-with requires a WAV path\n");
+                return 2;
+            }
+            second = argv[++i];
         }
     }
     if (format != "text" && format != "srt" && format != "ass" && format != "json") {
         std::fprintf(stderr, "unknown --format '%s' (want text|srt|ass|json)\n",
                      format.c_str());
+        return 2;
+    }
+    if (second && format != "json") {
+        std::fprintf(stderr, "Paired transcription requires --format json\n");
         return 2;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -63,10 +74,23 @@ static int cmd_transcribe(int argc, char** argv) {
                       ? m.config().default_max_new_tokens : 5120;
     }
     double audio_seconds = 0;
-    std::string text = mt::transcribe_wav(m, wav, max_new, &audio_seconds);
-    if (text.empty()) { std::fprintf(stderr, "transcription failed\n"); return 1; }
+    std::array<std::string, 2> paired;
+    std::string text;
+    if (second) {
+        if (!mt::transcribe_wav_pair(m, {wav, second}, max_new, paired, audio_seconds)) {
+            std::fprintf(stderr, "paired transcription failed\n");
+            return 1;
+        }
+    } else {
+        text = mt::transcribe_wav(m, wav, max_new, &audio_seconds);
+        if (text.empty()) { std::fprintf(stderr, "transcription failed\n"); return 1; }
+    }
 
-    if (format == "text") {
+    if (second) {
+        const auto json_first = mt::to_json(mt::subtitle_segments_from_transcript(paired[0], false));
+        const auto json_second = mt::to_json(mt::subtitle_segments_from_transcript(paired[1], false));
+        std::printf("[\n%s,\n%s]\n", json_first.c_str(), json_second.c_str());
+    } else if (format == "text") {
         // Byte-identical to the historical raw output.
         std::printf("%s\n", text.c_str());
     } else if (format == "json") {

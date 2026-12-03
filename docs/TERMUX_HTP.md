@@ -52,6 +52,14 @@ Use FFmpeg to convert other formats to PCM WAV.
 ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le input.wav
 ```
 
+The same pinned release provides a 535,272,448-byte Q4_0 checkpoint.
+Pass `--model /path/to/moss-transcribe-q4_0.gguf` to select it for a
+separate run. The launcher default selects Q8_0. Q4_0 supports the
+optimized HTP projection tiles and decoder packing on the pinned
+runtime. The Q4_0 file has SHA-256
+`571dc83e4dd4567bcf2070151d209454be4f6396d98b590ab92dfb49cddde178`.
+[Q4_0 release](https://huggingface.co/mudler/moss-transcribe.cpp-gguf/tree/54e4bbd17da3f84adf1c1bcf7791b9b9266f741e)
+
 ## Run
 
 Keep Termux on screen during each run. The launcher hashes the runtime
@@ -98,7 +106,7 @@ The HTP route retains CPU fallback for the large Whisper projections.
 The link launcher saves the encoder flags and decoder switches
 with the batch for resume.
 
-`MTD_HTP_PACKED_PROJECTIONS=1` packs eligible Q8_0 Q/K/V and gate/up
+`MTD_HTP_PACKED_PROJECTIONS=1` packs eligible Q8_0 or Q4_0 Q/K/V and gate/up
 weights while loading. The loader replaces the separate tensors in
 its backend allocation and preserves them for groups with unsupported
 shapes or types. The packed gate/up graph uses fused SwiGLU.
@@ -154,6 +162,28 @@ decoder settings so a resumed transcript uses the same numerical
 profile. The RAM bypass skips the admission threshold and low-memory
 stop on every chunk. Memory telemetry and the timeout remain active.
 Pass `--ram-guard` to restore admission and runtime memory checks.
+
+## Two independent chunks per decoder step
+
+Pass `--batch-size 2` to the link launcher to pair adjacent chunks
+that still need transcription. Batch size one is the default.
+The batch shares one model load and packs the two active tokens into
+one transformer projection and one CPU vocabulary projection.
+Whisper encoding and prompt prefill run per clip. The two sequences
+retain independent attention, KV caches, positions and EOS handling.
+When one sequence finishes, the other continues through ordinary
+single-token decode.
+
+```sh
+python tools/termux/transcribe_links.py --optimized --batch-size 2 'https://youtu.be/VIDEO_ID'
+```
+
+For local WAVs, pass `--pair-with second.wav --flash-attn --format json`
+to `tools/termux/run.py`. The output is an array of two transcript
+arrays in input order. The paired mode requires HTP Flash Attention
+and uses two KV caches. The link runner saves each result individually
+and resumes with the saved batch size. A cached partner leaves the
+pending chunk on the single path.
 
 ## Performance and device summaries
 

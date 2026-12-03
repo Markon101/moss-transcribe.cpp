@@ -57,7 +57,7 @@ MTD_TIMING=1 MTD_MEL_THREADS=4 MTD_HTP_TILE=768 MTD_HTP_CONV_TILE=512 \
 ```
 
 Set both tile variables to `0` for the corresponding untiled control.
-The experimental tile is 256–1,024 positions per eligible Q8 projection.
+The experimental tile is 256–1,024 positions per eligible Q8_0 or Q4_0 projection.
 It keeps the full 1,500-position Whisper attention window and applies bias
 after joining independently projected columns. The matched runtime limits
 Q8 multiplication to 1,024 input rows. The tile allows the decoder-sized
@@ -274,15 +274,11 @@ input rows took 1.558 and 2.777 ms. The full CPU vocabulary took
 3.183 / 3.199 ms for one row and 4.581 ms for two. Both probes include
 input upload and output readback.
 
-Pairing independent transcription chunks could reuse weight reads in
-both projection paths. The measured kernel ratios suggest about 2.2 s
-of projection savings per 60 s input if they carry over to every
-relevant graph. Sharing model load could save more. This is a budget
-estimate from isolated kernels. Independent chunks still need their
-own attention, KV state, EOS handling and output timestamps. The
-current runtime's quantized matrix path expects flat 2D inputs, so an
-implementation would pack projection rows together and keep each
-chunk's attention isolated.
+These isolated kernel ratios suggested about 2.2 s of projection
+savings per 60 s input if they carried over to every relevant graph.
+The paired implementation packs projection rows together for the
+runtime's flat 2D matrix path and keeps each chunk's attention and KV
+isolated. See the end-to-end results below.
 
 An offline n-gram lookup replay over two real token streams skipped at
 most 102 of 463 and 102 of 522 decoder calls, under a zero-cost
@@ -313,6 +309,57 @@ wide controls. The three JSON outputs were byte-identical. The
 launcher's four-thread setting remains the default. Treat Core IDs as
 device-specific and avoid Prime-only affinity where Android excludes
 those cores from the application's scheduling group.
+
+## Paired chunk results
+
+Two consecutive 60 s chunks and an 11 s tail ran in the same foreground
+profile with decoder Flash Attention, both encoder tiles, fast GELU,
+packed projections and host token selection. All samples had CPUs
+0–7 allowed. Encoder caching was disabled.
+
+| Mode | 131 s total child wall | Speed |
+| --- | ---: | ---: |
+| Serial before | 34.42 s | 3.81x |
+| Two-chunk decode and single tail | 30.36 s | 4.31x |
+| Serial after | 36.93 s | 3.55x |
+
+All three chunks kept the same words and speaker labels. The paired
+run changed timestamp boundaries by up to 10 ms on the second chunk.
+The other two chunks had identical JSON values. A mixed 11 s and
+44 s pair shared 70 steps before the longer clip continued singly.
+The short result matched serial JSON values and the long result kept
+words and speaker labels with up to 30 ms timestamp drift. The paired
+decoder uses an independent KV cache for each clip.
+
+## Q4_0 checkpoint control
+
+The published Q4_0 checkpoint is a separate download. The optimized
+loader packs compatible Q4_0 projections and tiles Q4_0 Whisper
+matrices. On the 11-second fixture, the Q4_0 run took 3.05 s versus
+4.05 s for the adjacent Q8_0 run. The three texts and speaker labels
+matched, with timestamp changes up to 70 ms. A separate Q4_0 run also
+completed paired HTP decode on the 11 s and 44 s clips. This is a
+short control and a compatibility check for the optional checkpoint.
+[Checkpoint options](TERMUX_HTP.md#checkpoint-and-audio)
+
+## Adreno OpenCL vocabulary check
+
+The pinned Adreno backend ran the full 151,936-row Q8 table. The
+probe includes input upload, projection and output readback.
+
+| Input rows | Four CPU threads | Adreno OpenCL |
+| --- | ---: | ---: |
+| One | 3.223 / 3.225 ms | 3.954 ms |
+| Two | 5.046 ms | 7.753 ms |
+
+The single-row Adreno result selected a different top token on two of
+112 deterministic probe inputs. The tested heterogeneous profile keeps
+the vocabulary projection on CPU and the decoder on Hexagon. A
+different matrix shape, larger batch or independent GPU workload needs
+its own comparison and a measurement of transfer and memory contention.
+A separate full-OpenCL run initialized Adreno and encoded the short
+fixture, then reached its 50 s timeout without emitting a transcript.
+[Upstream OpenCL backend](https://github.com/ggml-org/llama.cpp/blob/master/docs/backend/OPENCL.md)
 
 ## Where further work can transfer
 

@@ -8,6 +8,7 @@
 
 #include "model_loader.hpp"
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,10 @@ namespace mt {
 // whitespace stripped). Returns an empty string on error.
 std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new,
                            double* audio_seconds = nullptr);
+
+// Two independent clips share the decoder's weight projections.
+bool transcribe_wav_pair(ModelLoader& m, const std::array<std::string, 2>& paths, int max_new,
+                         std::array<std::string, 2>& transcripts, double& audio_seconds);
 
 // Transcribe already-decoded 16 kHz mono float PCM. Runs the audio front end,
 // prompt/fusion, greedy generation and detokenization -- the shared core behind

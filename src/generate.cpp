@@ -254,4 +254,49 @@ std::vector<int32_t> greedy_generate(Qwen3Decoder& dec, ModelLoader& m,
     return ids;
 }
 
+bool greedy_generate_pair(Qwen3Decoder& first, Qwen3Decoder& second, ModelLoader& model,
+                          const std::array<std::vector<float>, 2>& prompts,
+                          const std::array<int, 2>& positions, int max_new, int eos,
+                          std::array<std::vector<int32_t>, 2>& output) {
+    int32_t next[2];
+    Qwen3Decoder* decoder[2] = {&first, &second};
+    for (int i = 0; i < 2; ++i) {
+        std::vector<float> last;
+        if (!decoder[i]->prefill_last(prompts[i], positions[i], &last)) return false;
+        next[i] = decoder[i]->greedy_token_from_hidden(last);
+        if (next[i] < 0) return false;
+        output[i].clear();
+        output[i].reserve(max_new);
+    }
+
+    const int hidden = first.hidden();
+    bool active[2] = {true, true};
+    int paired_steps = 0;
+    while (active[0] || active[1]) {
+        for (int i = 0; i < 2; ++i) {
+            if (!active[i]) continue;
+            if (next[i] < 0) return false;
+            output[i].push_back(next[i]);
+            active[i] = next[i] != eos && static_cast<int>(output[i].size()) < max_new;
+        }
+        if (active[0] && active[1]) {
+            std::vector<float> embeddings;
+            if (!embed_rows_f32(model.tensor("token_embd.weight"), next, 2, hidden, &embeddings)) return false;
+            auto rows = first.decode_pair(second, embeddings);
+            if (rows.size() != 2u * hidden || !first.greedy_pair_from_hidden(rows, next)) return false;
+            ++paired_steps;
+        } else if (active[0] || active[1]) {
+            const int i = active[0] ? 0 : 1;
+            auto embedding = embed_token(model, next[i], hidden);
+            if (embedding.empty()) return false;
+            auto row = decoder[i]->decode_one(embedding);
+            if (row.empty()) return false;
+            next[i] = decoder[i]->greedy_token_from_hidden(row);
+        }
+    }
+    MT_LOGI("paired decode: %d shared steps, tokens=%zu,%zu",
+            paired_steps, output[0].size(), output[1].size());
+    return true;
+}
+
 }  // namespace mt

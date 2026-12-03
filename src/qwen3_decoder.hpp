@@ -55,15 +55,19 @@ public:
     // final-RMSNorm'd hidden [hidden]; advances past_len().
     std::vector<float> decode_one(const std::vector<float>& embed);
 
+    // Decode one token per independent history with shared projections.
+    std::vector<float> decode_pair(Qwen3Decoder& other, const std::vector<float>& embeds);
+    bool greedy_pair_from_hidden(const std::vector<float>& hidden_rows, int32_t* selected);
+
     void reset();
     int  past_len() const { return past_len_; }
 
 private:
     bool project_logits(const std::vector<float>& hidden_row, std::vector<float>* all,
-                        int32_t* selected);
+                        int32_t* selected, int rows = 1);
     bool host_argmax_ = false;
     bool run(const std::vector<float>& embeds, int T, std::vector<float>* out_hidden,
-             bool last_only = false);
+             bool last_only = false, Qwen3Decoder* other = nullptr);
 
     Qwen3Hparams hp_{};
     std::vector<Qwen3Layer> layers_;

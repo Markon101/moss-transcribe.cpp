@@ -1,6 +1,7 @@
 #include "transcribe.hpp"
 
 #include "audio_io.hpp"
+#include "backend.hpp"
 #include "audio_encoder.hpp"
 #include "audio_cache.hpp"
 #include "audio_span.hpp"
@@ -23,12 +24,12 @@ static std::string strip(const std::string& s) {
     return s.substr(b, e - b);
 }
 
-std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
-                              int max_new) {
+using Clock = std::chrono::steady_clock;
+
+static bool prepare_clip(ModelLoader& m, const std::vector<float>& samples, Tokenizer& tok,
+                         std::vector<float>& fused, int& seq, Clock::time_point& encoded) {
     const Config& c = m.config();
     const int hidden = c.text_hidden;
-    using Clock = std::chrono::steady_clock;
-    const auto started = Clock::now();
 
     // 2. Audio front end -> audio_embeds [hidden x n_tokens].
     int n_tokens = 0;
@@ -47,25 +48,36 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
     }
     if (audio_embeds.empty() || n_tokens <= 0) {
         MT_LOGE("transcribe_pcm16k: audio encoding failed");
-        return {};
+        return false;
     }
 
-    const auto encoded = Clock::now();
+    encoded = Clock::now();
 
     // 3. Tokenizer + input_ids (prompt with time-marker-interleaved audio span).
-    Tokenizer tok;
-    if (!tok.load(m)) { MT_LOGE("transcribe_pcm16k: tokenizer load failed"); return {}; }
+    if (!tok.load(m)) { MT_LOGE("transcribe_pcm16k: tokenizer load failed"); return false; }
     std::vector<int32_t> input_ids =
         build_input_ids(tok, c, c.default_prompt, n_tokens);
-    if (input_ids.empty()) { MT_LOGE("transcribe_pcm16k: build_input_ids empty"); return {}; }
+    if (input_ids.empty()) { MT_LOGE("transcribe_pcm16k: build_input_ids empty"); return false; }
 
     // 4. Fuse: embed lookup + masked_scatter audio injection.
-    std::vector<float> fused =
+    fused =
         fuse_embeds(m, input_ids, audio_embeds, n_tokens, hidden, c.audio_token_id);
-    if (fused.empty()) { MT_LOGE("transcribe_pcm16k: fuse_embeds failed"); return {}; }
+    if (fused.empty()) { MT_LOGE("transcribe_pcm16k: fuse_embeds failed"); return false; }
+
+    seq = static_cast<int>(input_ids.size());
+    return true;
+}
+
+std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples, int max_new) {
+    const Config& c = m.config();
+    const auto started = Clock::now();
+    Clock::time_point encoded;
+    Tokenizer tok;
+    std::vector<float> fused;
+    int seq = 0;
+    if (!prepare_clip(m, samples, tok, fused, seq, encoded)) return {};
 
     // 5. Greedy generate.
-    const int seq = (int)input_ids.size();
     Qwen3Decoder dec;
     if (!dec.load(m, seq + max_new + 16)) { MT_LOGE("transcribe_pcm16k: decoder load failed"); return {}; }
     const auto prepared = Clock::now();
@@ -97,6 +109,48 @@ std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_
     }
     if (audio_seconds) *audio_seconds = static_cast<double>(a.samples.size()) / a.sample_rate;
     return transcribe_pcm16k(m, a.samples, max_new);
+}
+
+bool transcribe_wav_pair(ModelLoader& m, const std::array<std::string, 2>& paths, int max_new,
+                         std::array<std::string, 2>& transcripts, double& audio_seconds) {
+    if (!htp_enabled()) {
+        MT_LOGE("Paired transcription requires HTP flash attention");
+        return false;
+    }
+    const auto started = Clock::now();
+    std::array<std::vector<float>, 2> prompts;
+    std::array<int, 2> positions{};
+    Tokenizer tokenizers[2];
+    Qwen3Decoder decoders[2];
+    audio_seconds = 0;
+    for (int i = 0; i < 2; ++i) {
+        Audio audio;
+        if (!load_audio_16k_mono(paths[i], audio)) return false;
+        audio_seconds += static_cast<double>(audio.samples.size()) / audio.sample_rate;
+        Clock::time_point encoded;
+        if (!prepare_clip(m, audio.samples, tokenizers[i], prompts[i], positions[i], encoded)) return false;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!decoders[i].load(m, positions[i] + max_new + 16) || !decoders[i].hparams().use_flash_attn) {
+            MT_LOGE("Unable to prepare both clips for HTP flash decoding");
+            return false;
+        }
+    }
+    const auto prepared = Clock::now();
+    std::array<std::vector<int32_t>, 2> ids;
+    if (!greedy_generate_pair(decoders[0], decoders[1], m, prompts, positions, max_new,
+                              m.config().eos_token_id, ids)) return false;
+    for (int i = 0; i < 2; ++i) {
+        transcripts[i] = strip(tokenizers[i].decode(ids[i]));
+        if (transcripts[i].empty()) return false;
+    }
+    if (std::getenv("MTD_TIMING")) {
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        MT_LOGI("time pair: prepare=%.1f ms generate=%.1f ms output_tokens=%zu,%zu",
+                Milliseconds(prepared - started).count(), Milliseconds(Clock::now() - prepared).count(),
+                ids[0].size(), ids[1].size());
+    }
+    return true;
 }
 
 }  // namespace mt

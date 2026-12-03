@@ -45,7 +45,7 @@ struct WeightUpload {
 };
 
 // A packed tensor replaces its input weights in the allocation and consumes
-// their original GGUF rows. Hexagon repacks the combined bytes once on upload.
+// their original quantized GGUF rows. Hexagon repacks the combined bytes once on upload.
 void add_packed_projection(ggml_context* ctx, gguf_context* gguf,
                            ggml_context* gguf_tensors, const std::string& prefix,
                            const char* target, int64_t width,
@@ -55,18 +55,21 @@ void add_packed_projection(ggml_context* ctx, gguf_context* gguf,
     if (width <= 0 || width % 128) return;
     std::vector<int64_t> indices;
     int64_t rows = 0;
+    ggml_type type = GGML_TYPE_COUNT;
     for (const auto& [suffix, expected_rows] : inputs) {
         const std::string name = prefix + suffix;
         const int64_t index = gguf_find_tensor(gguf, name.c_str());
         const auto* t = ggml_get_tensor(gguf_tensors, name.c_str());
-        if (index < 0 || !t || t->type != GGML_TYPE_Q8_0 ||
+        if (index < 0 || !t || (t->type != GGML_TYPE_Q8_0 && t->type != GGML_TYPE_Q4_0) ||
+            (type != GGML_TYPE_COUNT && t->type != type) ||
             ggml_n_dims(t) != 2 || t->ne[0] != width ||
             expected_rows <= 0 || t->ne[1] != expected_rows) return;
+        type = t->type;
         rows += expected_rows;
         indices.push_back(index);
     }
     if (rows > 16384) return;
-    auto* packed = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, width, rows);
+    auto* packed = ggml_new_tensor_2d(ctx, type, width, rows);
     ggml_set_name(packed, (prefix + target).c_str());
     for (int64_t index : indices) consumed.insert(index);
     uploads.push_back({packed, std::move(indices)});

@@ -23,6 +23,36 @@ inline struct ggml_tensor* rms_norm(struct ggml_context* ctx, struct ggml_tensor
     return ggml_mul(ctx, ggml_rms_norm(ctx, x, eps), w);
 }
 
+// One attention calculation per history. The two query columns share
+// projections and FFN work, but each reads only its own cache.
+ggml_tensor* paired_attention(ggml_context* ctx, ggml_cgraph* graph,
+                              ggml_tensor* q, ggml_tensor* k, ggml_tensor* v,
+                              const Qwen3KVSlot (&slots)[2], float scale) {
+    ggml_tensor* results[2];
+    for (int i = 0; i < 2; ++i) {
+        const auto column = [&](ggml_tensor* src) {
+            return ggml_view_4d(ctx, src, src->ne[0], src->ne[1], 1, 1,
+                                src->nb[1], src->nb[2], src->nb[3], i * src->nb[2]);
+        };
+        const auto append = [&](ggml_tensor* src, ggml_tensor* cache) {
+            auto* dst = ggml_view_4d(ctx, cache, cache->ne[0], cache->ne[1], 1, 1,
+                                     cache->nb[1], cache->nb[2], cache->nb[3],
+                                     slots[i].past * cache->nb[2]);
+            ggml_build_forward_expand(graph, ggml_cpy(ctx, column(src), dst));
+            return ggml_view_4d(ctx, cache, cache->ne[0], cache->ne[1], slots[i].past + 1, 1,
+                                cache->nb[1], cache->nb[2], cache->nb[3], 0);
+        };
+        auto* keys = append(k, slots[i].k);
+        auto* values = append(v, slots[i].v);
+        auto* attn = ggml_flash_attn_ext(ctx, ggml_permute(ctx, column(q), 0, 2, 1, 3),
+            ggml_permute(ctx, keys, 0, 2, 1, 3), ggml_permute(ctx, values, 0, 2, 1, 3),
+            nullptr, scale, 0.0f, 0.0f);
+        ggml_flash_attn_ext_set_prec(attn, GGML_PREC_F32);
+        results[i] = attn;
+    }
+    return ggml_concat(ctx, results[0], results[1], 2);
+}
+
 }  // namespace
 
 bool qwen3_load_layer(const ModelLoader& m, const std::string& prefix, int i, Qwen3Layer* out) {
@@ -63,7 +93,7 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
                                   const Qwen3Layer& w, const Qwen3Hparams& hp,
                                   struct ggml_cgraph* gf,
                                   struct ggml_tensor* k_cache, struct ggml_tensor* v_cache,
-                                  int past_seq) {
+                                  int past_seq, const Qwen3KVSlot* second) {
     const int hd     = hp.head_dim;
     const int n_h    = hp.n_heads;
     const int n_kv_h = hp.n_kv_heads;
@@ -115,53 +145,57 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
     }
 
     Qwen3LayerOut out;
-    struct ggml_tensor* k_used;
-    struct ggml_tensor* v_used;
-    if (k_cache) {
-        // ---- device-resident cache: store new columns, read prefix by view ----
-        const int64_t kv = (int64_t)past_seq + n_tokens;
-        struct ggml_tensor* k_dst = ggml_view_4d(ctx, k_cache, hd, n_kv_h, n_tokens, 1,
-            k_cache->nb[1], k_cache->nb[2], k_cache->nb[3], (size_t)past_seq * k_cache->nb[2]);
-        struct ggml_tensor* v_dst = ggml_view_4d(ctx, v_cache, hd, n_kv_h, n_tokens, 1,
-            v_cache->nb[1], v_cache->nb[2], v_cache->nb[3], (size_t)past_seq * v_cache->nb[2]);
-        out.k_store = ggml_cpy(ctx, k, k_dst);
-        out.v_store = ggml_cpy(ctx, v, v_dst);
-        // Expand the stores NOW so they execute before this layer's attention
-        // read of the same buffer (ordering by node insertion order).
-        ggml_build_forward_expand(gf, out.k_store);
-        ggml_build_forward_expand(gf, out.v_store);
-        k_used = ggml_view_4d(ctx, k_cache, hd, n_kv_h, kv, 1,
-            k_cache->nb[1], k_cache->nb[2], k_cache->nb[3], 0);
-        v_used = ggml_view_4d(ctx, v_cache, hd, n_kv_h, kv, 1,
-            v_cache->nb[1], v_cache->nb[2], v_cache->nb[3], 0);
-    } else {
-        // ---- additive path: concat past K/V along the sequence dim (axis 2) ----
-        struct ggml_tensor* k_full = k_past ? ggml_concat(ctx, k_past, k, /*dim=*/2) : k;
-        struct ggml_tensor* v_full = v_past ? ggml_concat(ctx, v_past, v, /*dim=*/2) : v;
-        k_used = k_full;
-        v_used = v_full;
-        out.k_full = ggml_cont(ctx, k_full);
-        out.v_full = ggml_cont(ctx, v_full);
-    }
-
-    // ---- eager GQA attention (shared by both paths) ----
-    struct ggml_tensor* q_p = ggml_permute(ctx, q,      0, 2, 1, 3);  // [hd, seq, n_h, b]
-    struct ggml_tensor* k_p = ggml_permute(ctx, k_used, 0, 2, 1, 3);  // [hd, seq_kv, n_kv, b]
-    struct ggml_tensor* v_p = ggml_permute(ctx, v_used, 0, 2, 1, 3);
-
     const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
-
     struct ggml_tensor* o;
-    if (hp.use_flash_attn) {
-        // flash_attn_ext already returns [head_dim, heads, tokens, batch].
-        o = ggml_flash_attn_ext(ctx, q_p, k_p, v_p, mask, scale, 0.0f, 0.0f);
-        ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+    if (second) {
+        const Qwen3KVSlot slots[2] = {{k_cache, v_cache, past_seq}, *second};
+        o = paired_attention(ctx, gf, q, k, v, slots, scale);
     } else {
-        struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
-        ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
-        struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, 0.0f);
-        struct ggml_tensor* v_t = maybe_cont(ctx, ggml_transpose(ctx, v_p));
-        o = ggml_permute(ctx, ggml_mul_mat(ctx, v_t, attn), 0, 2, 1, 3);
+        struct ggml_tensor* k_used;
+        struct ggml_tensor* v_used;
+        if (k_cache) {
+            // ---- device-resident cache: store new columns, read prefix by view ----
+            const int64_t kv = (int64_t)past_seq + n_tokens;
+            struct ggml_tensor* k_dst = ggml_view_4d(ctx, k_cache, hd, n_kv_h, n_tokens, 1,
+                k_cache->nb[1], k_cache->nb[2], k_cache->nb[3], (size_t)past_seq * k_cache->nb[2]);
+            struct ggml_tensor* v_dst = ggml_view_4d(ctx, v_cache, hd, n_kv_h, n_tokens, 1,
+                v_cache->nb[1], v_cache->nb[2], v_cache->nb[3], (size_t)past_seq * v_cache->nb[2]);
+            out.k_store = ggml_cpy(ctx, k, k_dst);
+            out.v_store = ggml_cpy(ctx, v, v_dst);
+            // Expand the stores NOW so they execute before this layer's attention
+            // read of the same buffer (ordering by node insertion order).
+            ggml_build_forward_expand(gf, out.k_store);
+            ggml_build_forward_expand(gf, out.v_store);
+            k_used = ggml_view_4d(ctx, k_cache, hd, n_kv_h, kv, 1,
+                k_cache->nb[1], k_cache->nb[2], k_cache->nb[3], 0);
+            v_used = ggml_view_4d(ctx, v_cache, hd, n_kv_h, kv, 1,
+                v_cache->nb[1], v_cache->nb[2], v_cache->nb[3], 0);
+        } else {
+            // ---- additive path: concat past K/V along the sequence dim (axis 2) ----
+            struct ggml_tensor* k_full = k_past ? ggml_concat(ctx, k_past, k, /*dim=*/2) : k;
+            struct ggml_tensor* v_full = v_past ? ggml_concat(ctx, v_past, v, /*dim=*/2) : v;
+            k_used = k_full;
+            v_used = v_full;
+            out.k_full = ggml_cont(ctx, k_full);
+            out.v_full = ggml_cont(ctx, v_full);
+        }
+
+        // ---- eager GQA attention (shared by both paths) ----
+        struct ggml_tensor* q_p = ggml_permute(ctx, q,      0, 2, 1, 3);  // [hd, seq, n_h, b]
+        struct ggml_tensor* k_p = ggml_permute(ctx, k_used, 0, 2, 1, 3);  // [hd, seq_kv, n_kv, b]
+        struct ggml_tensor* v_p = ggml_permute(ctx, v_used, 0, 2, 1, 3);
+
+        if (hp.use_flash_attn) {
+            // flash_attn_ext already returns [head_dim, heads, tokens, batch].
+            o = ggml_flash_attn_ext(ctx, q_p, k_p, v_p, mask, scale, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_prec(o, GGML_PREC_F32);
+        } else {
+            struct ggml_tensor* scores = ggml_mul_mat(ctx, k_p, q_p);
+            ggml_mul_mat_set_prec(scores, GGML_PREC_F32);
+            struct ggml_tensor* attn = ggml_soft_max_ext(ctx, scores, mask, scale, 0.0f);
+            struct ggml_tensor* v_t = maybe_cont(ctx, ggml_transpose(ctx, v_p));
+            o = ggml_permute(ctx, ggml_mul_mat(ctx, v_t, attn), 0, 2, 1, 3);
+        }
     }
 
     o = ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);

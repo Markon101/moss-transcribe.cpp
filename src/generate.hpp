@@ -12,6 +12,7 @@
 #include "model_loader.hpp"
 #include "qwen3_decoder.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -42,6 +43,11 @@ std::vector<float> embed_token(ModelLoader& m, int32_t t, int hidden);
 std::vector<int32_t> greedy_generate(Qwen3Decoder& dec, ModelLoader& m,
                                      const std::vector<float>& fused, int seq,
                                      int max_new, int eos);
+
+bool greedy_generate_pair(Qwen3Decoder& first, Qwen3Decoder& second, ModelLoader& model,
+                          const std::array<std::vector<float>, 2>& prompts,
+                          const std::array<int, 2>& positions, int max_new, int eos,
+                          std::array<std::vector<int32_t>, 2>& output);
 
 // Build the fused input embeddings [hidden x seq] (feature-fastest, token-major
 // flat: out[p*hidden + h]).

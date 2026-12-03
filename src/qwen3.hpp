@@ -20,6 +20,11 @@ bool qwen3_load_layer(const ModelLoader& m, int i, Qwen3Layer* out);   // qwen3.
 // (already build_forward_expand'd by the helper); k_full/v_full stay null.
 struct Qwen3LayerOut { struct ggml_tensor *y=nullptr,*k_full=nullptr,*v_full=nullptr,
                                            *k_store=nullptr,*v_store=nullptr; };
+struct Qwen3KVSlot {
+    ggml_tensor* k;
+    ggml_tensor* v;
+    int past;
+};
 // x:[hidden,T]; pos:int32[T]; mask:[kv,T] additive (0/-inf) or null (= no bias).
 // Additive path: k_past/v_past null on prefill (kv=T); returns k_full/v_full.
 // Device-cache path (k_cache != null): store the T new columns into k_cache at
@@ -30,6 +35,6 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
     const Qwen3Layer& w, const Qwen3Hparams& hp,
     struct ggml_cgraph* gf = nullptr,
     struct ggml_tensor* k_cache = nullptr, struct ggml_tensor* v_cache = nullptr,
-    int past_seq = 0);
+    int past_seq = 0, const Qwen3KVSlot* second = nullptr);
 }  // namespace mt
 #endif

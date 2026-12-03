@@ -32,6 +32,10 @@ quantization, or mobile inference defaults.
   Report timestamp or transcription differences explicitly.
 - Keep ggml headers, host libraries, and the DSP skeleton from one build.
   The NPU runtime and external Qwen checkout are independent dependencies.
+- Two-chunk decode shares projection rows and keeps separate Flash
+  Attention reads, KV buffers, positions and stop conditions. Compare
+  paired output with serial output on distinct clips of unequal lengths.
+  Check the single-chunk tail and resume with one cached chunk.
 - Follow the real backing buffer for views and in-place operators. For
   repacked tensors, use only operations supported by that exact ggml build.
   A successful tiny HTP probe validates dispatch and fallback, with full

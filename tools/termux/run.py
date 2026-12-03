@@ -193,6 +193,7 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('audio', nargs='?', type=Path)
+    parser.add_argument('--pair-with', type=Path, help='Share HTP decoder projections with a second WAV')
     parser.add_argument('--runtime', type=Path, default=ROOT / '.cache/npu-runtime')
     parser.add_argument('--build', type=Path, default=ROOT / 'build')
     parser.add_argument('--model', type=Path, default=ROOT / 'models/moss-transcribe-q8_0.gguf')
@@ -218,6 +219,9 @@ def main():
         parser.error('--min-available-mib must be positive')
     if args.flash_attn and args.device != 'htp':
         parser.error('--flash-attn requires the HTP device')
+    if args.pair_with and (not args.audio or args.probe or args.check or
+                           not args.flash_attn or args.format != 'json'):
+        parser.error('--pair-with requires two WAVs, --flash-attn and --format json')
     if not 1 <= args.max_new <= 8192 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('Use --max-new 1..8192 and a positive finite --timeout')
 
@@ -238,12 +242,16 @@ def main():
     else:
         if not args.audio or not args.audio.is_file() or not args.model.is_file():
             parser.error('Supply a PCM WAV and an existing GGUF (--model)')
+        durations = []
         try:
-            with wave.open(str(args.audio)) as wav:
-                duration = wav.getnframes() / wav.getframerate()
+            for path in ([args.audio, args.pair_with] if args.pair_with else [args.audio]):
+                with wave.open(str(path)) as wav:
+                    durations.append(wav.getnframes() / wav.getframerate())
         except (OSError, wave.Error, EOFError):
-            parser.error('Supply a readable PCM WAV')
-        positions = math.ceil(duration * 12.5) + 101 + args.max_new + 16
+            parser.error('Supply readable PCM WAVs')
+        duration = sum(durations)
+        positions = sum(math.ceil(seconds * 12.5) + 101 + args.max_new + 16
+                        for seconds in durations)
         kv_bytes = 2 if args.device == 'htp' and env.get('MTD_HTP_FLASH_ATTN') == '1' else 4
         kv_mib = positions * 28 * 2 * 128 * 8 * kv_bytes / MIB
         minimum = max(2560, args.model.stat().st_size / MIB + kv_mib + 1536)
@@ -251,6 +259,8 @@ def main():
         command = [str((args.build / 'moss-transcribe').resolve()), 'transcribe',
                    str(args.model.resolve()), str(args.audio.resolve()),
                    '--max-new', str(args.max_new), '--format', args.format]
+        if args.pair_with:
+            command.extend(['--pair-with', str(args.pair_with.resolve())])
     if not args.allow_background and not foreground():
         raise SystemExit('Put Termux in the foreground before starting MOSS')
     if args.ram_guard:
