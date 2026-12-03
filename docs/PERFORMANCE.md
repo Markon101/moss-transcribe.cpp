@@ -206,6 +206,114 @@ speaker labels matched at word level. Segment count went from 154 to
 10 ms. This is a sustained functional comparison. The two runs used
 different operating conditions.
 
+## Decoder bandwidth and thermal investigation
+
+A 60-second sample from the recording produced 464 tokens. With the
+tiled encoder and fast GELU enabled, the foreground run took 15.67 s.
+Whisper took 2.42 s, decoder steps took 8.97 s, and CPU vocabulary
+projection and selection took 1.91 s. A separate DSP profile logged
+9.46 s of DSP work across prefill and decode. Flash attention accounted
+for 4.57 s of that profile and matrix multiplications accounted for
+4.39 s. The instrumented and uninstrumented runs have distinct timing
+conditions.
+
+The Q8 checkpoint's decoder blocks contain 468 MB of weights. Scanning
+the F16 KV tensors across all 28 layers at roughly 1,090 positions
+represents another 125 MB of logical data per token. These sizes explain
+why both projection reuse and KV access deserve attention. Cache hits,
+DMA and tiling determine physical traffic. Qualcomm's public SM8750
+brief specifies up to 5,300 MHz LPDDR5X, and its HTP guide identifies
+memory bandwidth as a constraint for single-token decode.
+[SM8750 product brief](https://docs.qualcomm.com/doc/87-83196-1/87-83196-1_REV_D_Snapdragon_8_Elite_Mobile_Platform_Product_Brief.pdf#page=3) · [Qualcomm HTP documentation](https://docs.qualcomm.com/bundle/publicresource/topics/80-63442-10/htp_backend.html)
+
+### Foreground decoder experiments
+
+All rows use the same 60-second PCM input, pinned runtime and HTP
+profile. Each change varies one factor except the combined KV and
+attention row. Brackets show the relevant surrounding control runs.
+
+| Change | Reference wall | Candidate wall | Token result |
+| --- | ---: | ---: | --- |
+| Contiguous history per KV head | 15.18 / 16.71 s | 16.22 s | Exact IDs |
+| Requantize decoder FFN from Q8 to Q4_0 | 15.18 / 16.71 s | 15.68 s | Wording changed |
+| Select HVX for single-query flash attention | 14.69 / 16.72 s | 15.72 s | Exact IDs |
+| Combine contiguous KV and HVX decode attention | 15.68 / 16.71 s | 15.70 s | Exact IDs |
+| Disable host completion polling | 15.68 / 16.71 s | 19.29 s | Exact IDs |
+| Increase HVX workers from four to six | 15.68 / 16.71 s | 14.17 s | 377 tokens versus 464 |
+
+The Q4 experiment saved 126 MiB across 84 feed-forward tensors, with
+Q8 kept for vocabulary, attention projections and the encoder. It
+changed words and moved matched timestamps by up to 280 ms. Six HVX
+workers changed the amount of decoded content. Neither result
+qualifies as a quality-preserving speed improvement.
+
+In the polling arm, blocking lowered CPU use from about 130% to 91%
+and the mean Prime frequency from 2,206 MHz to 1,018 MHz relative to
+the first control. The head took 4.60 s with blocking versus 2.01 s
+in that control. In the prior continuous run, the first and last
+three full chunks showed median decoder step times of 19.70 and
+20.19 ms, Prime frequencies of 2,124 and 1,690 MHz, and battery
+temperatures of 34.0 and 37.3 C. These are observed changes during
+warming. Audio content, KV span, clock policy and device load also vary.
+
+### DSP counters and work sharing
+
+A separate 16-token diagnostic collected v79 PMU counters for prefill
+and decode using the runtime's event list override. Flash attention
+recorded L2 load-outstanding stalls, VTCM outstanding stalls and
+power-budget events. Matrix multiplication also recorded millions of
+HVX L2 load misses. The counters describe DSP events, including cache
+and VTCM activity. They provide no direct byte count for external DDR
+traffic or device-wide throttle attribution.
+[Qualcomm v79 PMU events](https://docs.qualcomm.com/doc/80-N2040-60/topic/pmu-events.html) · [Qualcomm HVX PMU events](https://docs.qualcomm.com/doc/80-N2040-61/topic/hvx-pmu-events.html)
+
+A separate model-weight probe projected one input row against Q8
+weights in 0.664 / 0.681 ms and two input rows in 0.845 ms. The probe uses
+32,768 real weight rows split into two legal HTP shards. Four and eight
+input rows took 1.558 and 2.777 ms. The full CPU vocabulary took
+3.183 / 3.199 ms for one row and 4.581 ms for two. Both probes include
+input upload and output readback.
+
+Pairing independent transcription chunks could reuse weight reads in
+both projection paths. The measured kernel ratios suggest about 2.2 s
+of projection savings per 60 s input if they carry over to every
+relevant graph. Sharing model load could save more. This is a budget
+estimate from isolated kernels. Independent chunks still need their
+own attention, KV state, EOS handling and output timestamps. The
+current runtime's quantized matrix path expects flat 2D inputs, so an
+implementation would pack projection rows together and keep each
+chunk's attention isolated.
+
+An offline n-gram lookup replay over two real token streams skipped at
+most 102 of 463 and 102 of 522 decoder calls, under a zero-cost
+verification assumption and up to eight guesses. That bounds what
+this particular draft strategy could contribute. A larger gain needs
+better acceptance or reuse across independent inputs.
+[llama.cpp prompt lookup example](https://github.com/ggml-org/llama.cpp/tree/master/examples/lookup)
+
+### Oryon host tuning
+
+The SM8750 handset exposes six Performance cores on CPUs 0–5 and two
+Prime cores on CPUs 6–7. The matched CPU library was already built
+with Clang's native target, FP16, FP16 FML, DOTPROD, I8MM and CPU
+repacking support. On this device, the installed compiler resolves
+both `-mcpu=native` and `-mcpu=oryon-1` to `oryon-1`.
+[Qualcomm CPU and memory specifications](https://docs.qualcomm.com/doc/87-83196-1/87-83196-1_REV_C_S_Snapdragon_8_Elite_Mobile_Platform_Product_Brief.pdf#page=3) · [LLVM Oryon target support](https://github.com/llvm/llvm-project/commit/6b9753a0ecf7fdea203c6faf23c3ad4bf432273c)
+
+| Full Q8 vocabulary projection | Median |
+| --- | ---: |
+| Four threads, all eight CPUs allowed | 3.180 / 3.199 ms |
+| Two threads, all eight CPUs allowed | 3.599 ms |
+| Two threads, Performance CPUs 0–1 | 4.200 ms |
+| Two threads, Prime CPUs 6–7 | 3.074 / 3.069 ms |
+
+In a separate foreground end-to-end 44 s bracket, two Prime-only
+threads took 10.65 s, between 10.11 s and 11.14 s for the four-thread
+wide controls. The three JSON outputs were byte-identical. The
+launcher's four-thread setting remains the default. Treat Core IDs as
+device-specific and avoid Prime-only affinity where Android excludes
+those cores from the application's scheduling group.
+
 ## Where further work can transfer
 
 - Profile the vocabulary projection on each backend. As encoder time
