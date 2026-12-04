@@ -114,6 +114,14 @@ worker and 79 ms with four. The mel arrays and a 60-second HTP transcript
 matched the serial controls byte for byte. These timings cover mel
 computation alone.
 
+## Live microphone on Termux
+
+Run `./transcribe-live.sh` after the Termux HTP build. It opens the local
+microphone, keeps the HTP worker resident and writes live TXT, Markdown,
+JSONL and hardware telemetry under `/sdcard/STT`. The U.S. Galaxy S25 Ultra
+(SM-S938U, Android 17) was validated with real speech and a screen-off
+transition. [Setup, capture backends and benchmarks](docs/LIVE_MICROPHONE.md)
+
 ## Build
 
 Clone with submodules (ggml is vendored at `third_party/ggml`):

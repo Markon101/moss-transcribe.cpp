@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -111,6 +112,66 @@ static int cmd_transcribe(int argc, char** argv) {
                      wall, audio_seconds, wall / audio_seconds, audio_seconds / wall);
     }
     return 0;
+}
+
+// One resident model and backend consume length-prefixed mono PCM. Clip
+// decoder state starts fresh for each window, just as in ordinary transcription.
+static int cmd_stream(int argc, char** argv) {
+    if (argc != 5 || std::strcmp(argv[3], "--max-new") != 0) {
+        std::fprintf(stderr, "usage: moss-transcribe stream <model.gguf> --max-new N\n");
+        return 2;
+    }
+    char* end = nullptr;
+    const long max_new = std::strtol(argv[4], &end, 10);
+    if (*end || max_new < 1 || max_new > 8192) {
+        std::fprintf(stderr, "--max-new must be in 1..8192\n");
+        return 2;
+    }
+    mt::ModelLoader model;
+    if (!model.load(argv[2])) {
+        std::fprintf(stderr, "load failed\n");
+        return 1;
+    }
+    model.promote_small_f16_to_f32();
+    std::puts("{\"ready\":true}");
+    if (std::fflush(stdout) != 0) return 1;
+
+    std::vector<uint8_t> input;
+    std::vector<float> samples;
+    for (;;) {
+        uint8_t header[4];
+        const size_t got = std::fread(header, 1, sizeof(header), stdin);
+        if (got == 0 && std::feof(stdin)) return 0;
+        if (got != sizeof(header)) {
+            std::fprintf(stderr, "incomplete PCM frame header\n");
+            return 1;
+        }
+        const uint32_t count = uint32_t(header[0]) | (uint32_t(header[1]) << 8)
+                             | (uint32_t(header[2]) << 16) | (uint32_t(header[3]) << 24);
+        if (count == 0 || count > 60 * 16000) {
+            std::fprintf(stderr, "invalid PCM frame count\n");
+            return 1;
+        }
+        input.resize(2 * count);
+        samples.resize(count);
+        if (std::fread(input.data(), 1, input.size(), stdin) != input.size()) {
+            std::fprintf(stderr, "incomplete PCM frame payload\n");
+            return 1;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            const int value = input[2 * i] | (input[2 * i + 1] << 8);
+            samples[i] = (value < 32768 ? value : value - 65536) * (1.0f / 32768.0f);
+        }
+        const auto text = mt::transcribe_pcm16k(model, samples, static_cast<int>(max_new));
+        if (text.empty()) {
+            std::puts("{\"error\":\"transcription returned no text\"}");
+        } else {
+            auto json = mt::to_json(mt::subtitle_segments_from_transcript(text, false));
+            json.erase(std::remove(json.begin(), json.end(), '\n'), json.end());
+            std::printf("{\"segments\":%s}\n", json.c_str());
+        }
+        if (std::fflush(stdout) != 0) return 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,6 +336,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[1], "version") == 0) { std::printf("%s\n", mt::version()); return 0; }
     if (std::strcmp(argv[1], "info") == 0) { return cmd_info(argc, argv); }
     if (std::strcmp(argv[1], "transcribe") == 0) { return cmd_transcribe(argc, argv); }
+    if (std::strcmp(argv[1], "stream") == 0) { return cmd_stream(argc, argv); }
     if (std::strcmp(argv[1], "quantize") == 0) { return cmd_quantize(argc - 2, argv + 2); }
     std::fprintf(stderr, "unknown subcommand: %s\n", argv[1]);
     return 2;
