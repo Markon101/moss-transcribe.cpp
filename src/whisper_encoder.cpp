@@ -44,6 +44,8 @@ ggml_tensor* conv1d_ph_f32(ggml_context* ctx, ggml_tensor* a, ggml_tensor* b,
 }  // namespace
 
 WhisperEncoder::WhisperEncoder(ModelLoader& m) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
     const Config& c = m.config();
     d_model_     = c.audio_d_model;
     n_layers_    = c.audio_layers;
@@ -79,11 +81,15 @@ WhisperEncoder::WhisperEncoder(ModelLoader& m) {
         L.fc2_w     = req(m, p + "ffn_2.w");
         L.fc2_b     = req(m, p + "ffn_2.b");
     }
+    if (std::getenv("MTD_TIMING")) {
+        MT_LOGI("time whisper initialization: %.3f ms",
+                std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+    }
 }
 
 void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_frames,
-                            std::vector<float>& out, int& out_T, int& out_D) const {
-    (void)n_mels;
+                            std::vector<float>& out, int& out_T, int& out_D, int read_frames) {
+    const auto building = GraphTiming::tick();
     const int d  = d_model_;
     const int H  = n_heads_;
     const int hd = d / H;
@@ -91,8 +97,8 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     const size_t max_nodes = 8192;
     const size_t mem = ggml_tensor_overhead() * max_nodes +
                        ggml_graph_overhead_custom(max_nodes, false);
-    std::vector<uint8_t> buf(mem);
-    GgmlCtxPtr ctx_ptr = make_ctx_buf(buf.data(), mem, /*no_alloc=*/true);
+    scratch_.resize(mem);
+    GgmlCtxPtr ctx_ptr = make_ctx_buf(scratch_.data(), mem, /*no_alloc=*/true);
     ggml_context* ctx = ctx_ptr.get();
 
     ggml_cgraph* gf = ggml_new_graph_custom(ctx, max_nodes, false);
@@ -112,7 +118,7 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
         }
         return ggml_gelu_erf(ctx, input);
     };
-    if (fast_gelu) MT_LOGI("Whisper: approximate GELU requested on HTP");
+    if (fast_gelu && !logged_profile_) MT_LOGI("Whisper: approximate GELU requested on HTP");
     const char* conv_setting = std::getenv("MTD_HTP_CONV_TILE");
     const long conv_tile = htp && conv_setting ? std::strtol(conv_setting, nullptr, 10) : 0;
 
@@ -134,7 +140,8 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     const char* setting = std::getenv("MTD_ENCODER_FLASH_ATTN");
     const bool host = htp_cpu_encoder() || ggml_backend_is_cpu(backend());
     const bool flash = setting && std::strcmp(setting, "1") == 0 && (htp || host);
-    if (flash) MT_LOGI("Whisper: fused attention (%s KV)", htp ? "F16" : "F32");
+    if (flash && !logged_profile_) MT_LOGI("Whisper: fused attention (%s KV)", htp ? "F16" : "F32");
+    logged_profile_ = true;
 
     // Split independent projection columns. Attention still sees the whole window.
     const char* tile_setting = std::getenv("MTD_HTP_TILE");
@@ -199,8 +206,9 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
     ggml_set_output(cur);
     ggml_build_forward_expand(gf, cur);
 
+    GraphTiming::add(&GraphTiming::build_ms, building);
     const bool ok = compute_graph_with_inputs(gf, [&]() {
-        ggml_backend_tensor_set(mel_in, mel.data(), 0, mel.size() * sizeof(float));
+        upload_tensor(mel_in, mel.data(), mel.size() * sizeof(float));
     }, htp_cpu_encoder() ? GraphTarget::Host : GraphTarget::Primary);
     if (!ok) {
         MT_LOGE("whisper_encoder: graph compute failed");
@@ -211,7 +219,16 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
 
     out_D = (int)cur->ne[0];   // d_model
     out_T = (int)cur->ne[1];   // T
-    read_tensor_f32(cur, &out);
+    if (read_frames > 0 && read_frames < out_T && cur->type == GGML_TYPE_F32 &&
+        ggml_is_contiguous(cur)) {
+        // The adaptor would immediately discard the remaining frames.
+        out_T = read_frames;
+        out.resize(static_cast<size_t>(out_D) * out_T);
+        read_tensor(cur, out.data(), out.size() * sizeof(float));
+    } else if (!read_tensor_f32(cur, &out)) {
+        out.clear();
+        out_T = out_D = 0;
+    }
 }
 
 }  // namespace mt

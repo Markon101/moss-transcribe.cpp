@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 #include "model_loader.hpp"
 #include <ggml.h>
@@ -12,10 +13,12 @@ class WhisperEncoder {
 public:
     explicit WhisperEncoder(ModelLoader& m);
     void encode(const std::vector<float>& mel, int n_mels, int n_frames,
-                std::vector<float>& out, int& out_T, int& out_D) const;
+                std::vector<float>& out, int& out_T, int& out_D, int read_frames = 0);
 private:
     int d_model_, n_layers_, n_heads_, ffn_, max_src_pos_;
     ggml_tensor *conv1_w_, *conv1_b_, *conv2_w_, *conv2_b_, *pos_embd_, *ln_post_w_, *ln_post_b_;
     std::vector<WhisperLayer> layers_;
+    std::vector<uint8_t> scratch_;
+    bool logged_profile_ = false;
 };
 } // namespace mt

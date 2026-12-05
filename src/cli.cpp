@@ -2,6 +2,7 @@
 #include "model_loader.hpp"
 #include "transcribe.hpp"
 #include "subtitle.hpp"
+#include "live_process.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -117,8 +118,9 @@ static int cmd_transcribe(int argc, char** argv) {
 // One resident model and backend consume length-prefixed mono PCM. Clip
 // decoder state starts fresh for each window, just as in ordinary transcription.
 static int cmd_stream(int argc, char** argv) {
-    if (argc != 5 || std::strcmp(argv[3], "--max-new") != 0) {
-        std::fprintf(stderr, "usage: moss-transcribe stream <model.gguf> --max-new N\n");
+    const bool ephemeral = argc == 6 && std::strcmp(argv[5], "--ephemeral") == 0;
+    if ((argc != 5 && !ephemeral) || std::strcmp(argv[3], "--max-new") != 0) {
+        std::fprintf(stderr, "usage: moss-transcribe stream <model.gguf> --max-new N [--ephemeral]\n");
         return 2;
     }
     char* end = nullptr;
@@ -127,12 +129,27 @@ static int cmd_stream(int argc, char** argv) {
         std::fprintf(stderr, "--max-new must be in 1..8192\n");
         return 2;
     }
+    if (!mt::prepare_live_process(ephemeral)) {
+        std::fprintf(stderr, "failed to initialize live process protection\n");
+        return 1;
+    }
+    const auto enabled = [](const char* name) {
+        const char* value = std::getenv(name);
+        return !value || std::strcmp(value, "0") != 0;
+    };
+    const auto starting = std::chrono::steady_clock::now();
     mt::ModelLoader model;
     if (!model.load(argv[2])) {
         std::fprintf(stderr, "load failed\n");
         return 1;
     }
     model.promote_small_f16_to_f32();
+    if (std::getenv("MTD_TIMING")) {
+        std::fprintf(stderr, "time live model and backend: %.3f ms\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - starting).count());
+    }
+    mt::LiveTranscriber transcriber(model, enabled("MTD_LIVE_FAST_AUDIO"),
+                                   enabled("MTD_LIVE_REUSE"), !ephemeral);
     std::puts("{\"ready\":true}");
     if (std::fflush(stdout) != 0) return 1;
 
@@ -158,13 +175,23 @@ static int cmd_stream(int argc, char** argv) {
             std::fprintf(stderr, "incomplete PCM frame payload\n");
             return 1;
         }
+        const auto converting = std::chrono::steady_clock::now();
         for (uint32_t i = 0; i < count; ++i) {
             const int value = input[2 * i] | (input[2 * i + 1] << 8);
             samples[i] = (value < 32768 ? value : value - 65536) * (1.0f / 32768.0f);
         }
-        const auto text = mt::transcribe_pcm16k(model, samples, static_cast<int>(max_new));
-        if (text.empty()) {
-            std::puts("{\"error\":\"transcription returned no text\"}");
+        if (std::getenv("MTD_TIMING")) {
+            std::fprintf(stderr, "time live pcm conversion: %.3f ms\n",
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - converting).count());
+        }
+        std::string text;
+        const bool ok = transcriber.transcribe(samples, static_cast<int>(max_new), text);
+        if (ephemeral) {
+            std::fill(input.begin(), input.end(), uint8_t{0});
+            std::fill(samples.begin(), samples.end(), 0.0f);
+        }
+        if (!ok) {
+            std::puts("{\"error\":\"transcription failed\"}");
         } else {
             auto json = mt::to_json(mt::subtitle_segments_from_transcript(text, false));
             json.erase(std::remove(json.begin(), json.end(), '\n'), json.end());

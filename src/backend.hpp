@@ -23,11 +23,35 @@
 #include "ggml-backend.h"
 #include "ggml.h"
 
+#include <chrono>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace mt {
+
+// Optional per-request aggregate. Durations are host wall time and include
+// waits inside each phase. Buffer sizes describe ggml's workspace, not DSP
+// memory use or physical bus traffic.
+struct GraphTiming {
+    using Clock = std::chrono::steady_clock;
+    double build_ms = 0, placement_ms = 0, allocation_ms = 0, upload_ms = 0, execute_ms = 0, read_ms = 0;
+    size_t graphs = 0, htp_ops = 0, cpu_ops = 0, flash_ops = 0, splits = 0;
+    size_t htp_workspace = 0, cpu_workspace = 0, upload_bytes = 0, read_bytes = 0;
+
+    explicit GraphTiming(bool enabled);
+    ~GraphTiming();
+    GraphTiming(const GraphTiming&) = delete;
+    GraphTiming& operator=(const GraphTiming&) = delete;
+
+    static Clock::time_point tick();
+    static void add(double GraphTiming::*field, Clock::time_point since);
+private:
+    bool enabled_;
+};
+
+void upload_tensor(ggml_tensor* tensor, const void* data, size_t bytes);
+void read_tensor(const ggml_tensor* tensor, void* data, size_t bytes);
 
 // Returns the process-wide backend, or null if an explicit HTP request failed.
 ggml_backend_t backend();

@@ -15,6 +15,7 @@ cmake --build build --target moss-transcribe-cli moss-live-aaudio --parallel 1
 ./transcribe-live.sh --mic-check
 ./transcribe-live.sh
 ./transcribe-live.sh --allow-background
+./transcribe-live.sh --ephemeral --allow-background
 ~~~
 
 Grant Android microphone access to Termux and enable the system microphone
@@ -34,6 +35,16 @@ and `--queue-chunks` to tune latency and backlog. The queue holds 12 pending
 windows by default. If it fills, capture continues and the oldest waiting
 window becomes an explicit gap in JSONL. Use `--vad energy` for RMS gating
 or `--vad off` to decode every window.
+
+`--min-voiced-seconds` sets how much newly captured voiced audio qualifies a
+window. The default is 0.12 seconds. `--speech-tail-seconds` optionally crops
+trailing VAD silence from endpoint windows after the endpoint has been
+decided. The default keeps the full endpoint tail. A higher minimum can
+discard quiet or short utterances. Tail cropping can change text and timing.
+`--timestamp-vad-margin 0.20` can suppress output timed away from
+VAD-positive frames. A larger margin accommodates more timestamp error.
+Keep it unset for the original delivery policy, or test it on the speech
+you expect to capture. The VAD does not classify music or language.
 
 Speech is printed on stdout as windows finalize. Matching word prefixes near
 an overlapping boundary are removed conservatively using the previous
@@ -56,7 +67,35 @@ VAD endpoint wait. Recording time is counted from PCM frames. Observatory
 inference totals include any overlap sent through the decoder.
 Press Ctrl+C once to release the microphone and finish buffered speech. Press
 it twice to abort the worker. Interruption gaps are logged. `--duration`
-sets an optional cap in captured seconds.
+sets an optional cap in captured seconds. After an AAudio stream error or a
+PCM stall, the launcher flushes the interrupted window, resets VAD and reopens
+the same microphone configuration up to `--capture-retries` times per session
+(default two). The resident decoder stays loaded. Gap rows record the estimated
+wall-clock outage. Transcript times follow the captured sample clock.
+
+`--profile-stages` measures capture ingestion, VAD, segmentation and worker
+stages. In persistent mode, `engine.log` includes model and backend startup,
+mel tables and filter reads, Whisper and adaptor setup, KV allocation, graph
+placement and allocation, logical buffer transfers, synchronized execution,
+and decoder stages. The report adds endpoint and delivery timing. Read
+[the engineering report](LIVE_OPTIMIZATION_PASS_2.md) for measurement definitions,
+fixtures and reproducible commands.
+
+### Ephemeral sessions
+
+`--ephemeral` prints the same text to stdout. The launcher keeps PCM, decoder
+state, and overlap text in memory as needed, then releases its references. It
+creates no transcript files, audio recordings, engine or capture logs, status
+file, session directory or audio embedding cache. It disables core dumps for
+its native worker, AAudio helper and Python launcher on Linux/Android. Use
+AAudio or a streaming backend. Automatic selection excludes the file-backed
+Termux:API recorder, and an explicit `--capture termux-api` is rejected.
+
+For content-free metrics, pass `--telemetry log --telemetry-dir /your/path`.
+Redirecting or piping stdout, terminal scrollback, screen recording, external
+capture servers, operating-system diagnostics, swap, and privileged access
+remain outside the application's control. Ephemeral mode is a storage policy,
+with no guarantee of forensic memory erasure.
 
 ## Capture backends
 

@@ -1,8 +1,5 @@
 #include "audio_encoder.hpp"
 
-#include "mel.hpp"
-#include "whisper_encoder.hpp"
-#include "audio_adaptor.hpp"
 #include "common.hpp"   // MT_LOGE / MT_LOGW
 
 #include <algorithm>
@@ -14,7 +11,8 @@
 
 namespace mt {
 
-AudioEncoder::AudioEncoder(ModelLoader& m) : m_(m) {}
+AudioEncoder::AudioEncoder(ModelLoader& m, bool fast_audio)
+    : m_(m), mel_(m), encoder_(m), adaptor_(m), fast_audio_(fast_audio) {}
 
 std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
                                         int& n_tokens, int hidden) {
@@ -35,12 +33,9 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
         return out;
     }
 
-    WhisperMel     mel(m_);
-    WhisperEncoder enc(m_);
-
     // Accumulate trimmed encoder frames from every chunk, feature-fastest
     // (concat[t*eD + d]), then run the adaptor once on the whole thing.
-    std::vector<float> concat;
+    concat_.clear();
     int eD = 0;
     int total_token_len = 0;
 
@@ -57,37 +52,34 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
         total_token_len += token_len;
 
         // Pad chunk to feat_n_samples.
-        std::vector<float> chunk(samples16k.begin() + (long)off,
-                                 samples16k.begin() + (long)(off + unpadded));
-        chunk.resize((size_t)chunk_samples, 0.0f);
+        chunk_.assign(samples16k.begin() + off, samples16k.begin() + off + unpadded);
+        chunk_.resize((size_t)chunk_samples, 0.0f);
 
-        std::vector<float> feat; int n_mels = 0, T = 0;
+        int n_mels = 0, T = 0;
         const auto started = Clock::now();
-        mel.compute(chunk, feat, n_mels, T);
+        mel_.compute(chunk_, features_, n_mels, T, fast_audio_);
         const auto after_mel = Clock::now();
 
-        std::vector<float> eh; int eT = 0, cD = 0;
-        enc.encode(feat, n_mels, T, eh, eT, cD);
+        const int Ttrim = token_len * c.audio_merge_size;
+        int eT = 0, cD = 0;
+        encoder_.encode(features_, n_mels, T, encoded_, eT, cD, fast_audio_ ? Ttrim : 0);
         mel_ms += ms(after_mel - started);
         encoder_ms += ms(Clock::now() - after_mel);
         if (eD == 0) eD = cD;
         else if (cD != eD) { MT_LOGE("AudioEncoder: eD mismatch %d vs %d", cD, eD); return out; }
 
-        const int Ttrim = token_len * c.audio_merge_size;  // token_len * 4
         if (Ttrim > eT) { MT_LOGE("AudioEncoder: trim %d > eT=%d", Ttrim, eT); return out; }
 
-        concat.insert(concat.end(), eh.begin(),
-                      eh.begin() + (size_t)Ttrim * (size_t)eD);
+        concat_.insert(concat_.end(), encoded_.begin(),
+                       encoded_.begin() + (size_t)Ttrim * (size_t)eD);
     }
 
-    if (concat.empty() || eD <= 0) { MT_LOGE("AudioEncoder: no encoder frames"); return out; }
+    if (concat_.empty() || eD <= 0) { MT_LOGE("AudioEncoder: no encoder frames"); return out; }
 
-    const int concatT = (int)(concat.size() / (size_t)eD);
-
-    AudioAdaptor ad(m_);
+    const int concatT = (int)(concat_.size() / (size_t)eD);
     int N = 0, H = 0;
     const auto started = Clock::now();
-    ad.apply(concat, concatT, eD, out, N, H);
+    adaptor_.apply(concat_, concatT, eD, out, N, H);
     if (timing) {
         MT_LOGI("time audio: mel=%.1f ms whisper=%.1f ms adaptor=%.1f ms",
                 mel_ms, encoder_ms, ms(Clock::now() - started));
@@ -102,6 +94,14 @@ std::vector<float> AudioEncoder::encode(const std::vector<float>& samples16k,
     }
     n_tokens = N;
     return out;
+}
+
+void AudioEncoder::release_audio() {
+    mel_.release_samples();
+    chunk_.clear();
+    features_.clear();
+    encoded_.clear();
+    concat_.clear();
 }
 
 }  // namespace mt

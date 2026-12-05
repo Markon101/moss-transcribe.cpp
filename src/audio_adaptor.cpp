@@ -6,7 +6,9 @@
 
 #include "ggml-backend.h"
 
+#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <vector>
 
@@ -21,6 +23,8 @@ ggml_tensor* req(ModelLoader& m, const char* name) {
 }  // namespace
 
 AudioAdaptor::AudioAdaptor(ModelLoader& m) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
     const Config& c = m.config();
     merge_  = c.audio_merge_size;
     in_dim_ = c.adaptor_input_dim;
@@ -33,21 +37,26 @@ AudioAdaptor::AudioAdaptor(ModelLoader& m) {
     fc2_b_ = req(m, "adaptor.fc2.b");
     ln_w_  = req(m, "adaptor.ln.w");
     ln_b_  = req(m, "adaptor.ln.b");
+    if (std::getenv("MTD_TIMING")) {
+        MT_LOGI("time adaptor initialization: %.3f ms",
+                std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+    }
 }
 
 void AudioAdaptor::apply(const std::vector<float>& enc, int T, int D,
-                         std::vector<float>& out, int& N, int& H) const {
+                         std::vector<float>& out, int& N, int& H) {
     const int Ttrim = (T / merge_) * merge_;
     N = Ttrim / merge_;
     H = hidden_;
     out.clear();
     if (N <= 0) return;
 
+    const auto building = GraphTiming::tick();
     const size_t max_nodes = 256;
     const size_t mem = ggml_tensor_overhead() * max_nodes +
                        ggml_graph_overhead_custom(max_nodes, false);
-    std::vector<uint8_t> buf(mem);
-    GgmlCtxPtr ctx_ptr = make_ctx_buf(buf.data(), mem, /*no_alloc=*/true);
+    scratch_.resize(mem);
+    GgmlCtxPtr ctx_ptr = make_ctx_buf(scratch_.data(), mem, /*no_alloc=*/true);
     ggml_context* ctx = ctx_ptr.get();
 
     ggml_cgraph* gf = ggml_new_graph_custom(ctx, max_nodes, false);
@@ -75,9 +84,9 @@ void AudioAdaptor::apply(const std::vector<float>& enc, int T, int D,
     ggml_set_output(cur);
     ggml_build_forward_expand(gf, cur);
 
+    GraphTiming::add(&GraphTiming::build_ms, building);
     const bool ok = compute_graph_with_inputs(gf, [&]() {
-        ggml_backend_tensor_set(enc_in, enc.data(),
-                                0, (size_t)D * (size_t)T * sizeof(float));
+        upload_tensor(enc_in, enc.data(), (size_t)D * (size_t)T * sizeof(float));
     });
     if (!ok) {
         MT_LOGE("audio_adaptor: graph compute failed");

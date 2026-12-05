@@ -10,6 +10,8 @@ import signal
 import subprocess
 import time
 
+from termux_ipc import run_termux_api
+
 
 def read(path):
     try:
@@ -25,52 +27,72 @@ def number(path):
         return None
 
 
-def android_battery():
-    executable = shutil.which('termux-battery-status')
-    if executable:
-        try:
-            result = subprocess.run([executable], capture_output=True, text=True, timeout=2)
-            info = json.loads(result.stdout)
-            if result.returncode == 0 and isinstance(info, dict) and 'status' in info:
-                voltage = info.get('voltage')
-                if isinstance(voltage, (int, float)) and 0 < voltage <= 30000:
-                    info['voltage'] = voltage * 1000  # API mV -> µV
-                else:
-                    info.pop('voltage', None)
-                print(json.dumps({key: info[key] for key in
-                                  ('status', 'plugged', 'percentage', 'temperature', 'current', 'voltage')
-                                  if key in info} | {'source': 'termux-battery-status'}))
-                return
-        except (OSError, ValueError, subprocess.TimeoutExpired):
-            pass
-    # Android 17 IBatteryPropertiesRegistrar.getProperty. Strictly check the
-    # parcel layout before accepting its signed 64-bit out parameter.
+def battery_properties():
+    # Android 17 IBatteryPropertiesRegistrar.getProperty. Accept only the
+    # known parcel layout and a recognized status before using this provider.
     getprop = shutil.which('getprop')
-    sdk = subprocess.run([getprop, 'ro.build.version.sdk'], capture_output=True, text=True).stdout.strip() if getprop else ''
-    if sdk == '37':
-        info = {}
-        for prop, key in [(4, 'percentage'), (6, 'status'), (2, 'current')]:
-            output = subprocess.run(['/system/bin/service', 'call', 'batteryproperties',
-                                     '1', 'i32', str(prop)], capture_output=True, text=True).stdout
-            words = []
-            for line in output.splitlines():
-                match = re.match(r"0x[0-9a-f]+:\s*((?:[0-9a-f]{8}\s+)+)", line)
-                if match:
-                    words.extend(int(word, 16) for word in match[1].split())
-            if len(words) < 5 or words[:3] != [0, 0, 1]:
-                continue
-            value = (words[4] << 32) | words[3]
-            if value >= 1 << 63:
-                value -= 1 << 64
-            if key == 'status':
-                value = {2:'CHARGING', 3:'DISCHARGING', 4:'NOT_CHARGING', 5:'FULL'}.get(value)
-            if key == 'current' and abs(value) > 100_000_000:
-                continue
-            if value is not None and (key != 'percentage' or 0 <= value <= 100):
-                info[key] = value
-        if 'status' in info:
-            print(json.dumps(info | {'source': 'Android BatteryProperties'}))
-            return
+    if not getprop:
+        return {}
+    try:
+        sdk = subprocess.run([getprop, 'ro.build.version.sdk'], capture_output=True,
+                             text=True, timeout=0.4).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    if sdk != '37':
+        return {}
+    info = {}
+    for prop, key in [(6, 'status'), (4, 'percentage'), (2, 'current'), (1, 'charge')]:
+        try:
+            output = subprocess.run(['/system/bin/service', 'call', 'batteryproperties', '1', 'i32', str(prop)],
+                                    capture_output=True, text=True, timeout=0.4).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        words = []
+        for line in output.splitlines():
+            match = re.match(r"0x[0-9a-f]+:\s*((?:[0-9a-f]{8}\s+)+)", line)
+            if match:
+                words.extend(int(word, 16) for word in match[1].split())
+        if len(words) < 5 or words[:3] != [0, 0, 1]:
+            continue
+        value = (words[4] << 32) | words[3]
+        if value >= 1 << 63:
+            value -= 1 << 64
+        if key == 'status':
+            value = {2: 'CHARGING', 3: 'DISCHARGING', 4: 'NOT_CHARGING', 5: 'FULL'}.get(value)
+        if key == 'charge' and not 0 <= value <= 100_000_000:
+            continue
+        if key == 'current' and abs(value) > 100_000_000:
+            continue
+        if value is not None and (key != 'percentage' or 0 <= value <= 100):
+            info[key] = value
+    return info | {'source': 'Android BatteryProperties'} if 'status' in info else {}
+
+
+def termux_battery():
+    executable = shutil.which('termux-battery-status')
+    if not executable:
+        return {}
+    try:
+        result = run_termux_api([executable], timeout=2)
+        info = json.loads(result.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+    if result.returncode or not isinstance(info, dict) or 'status' not in info:
+        return {}
+    voltage = info.get('voltage')
+    if isinstance(voltage, (int, float)) and 0 < voltage <= 30000:
+        info['voltage'] = voltage * 1000  # API mV -> µV
+    else:
+        info.pop('voltage', None)
+    return {key: info[key] for key in ('status', 'plugged', 'percentage', 'temperature', 'current', 'voltage')
+            if key in info} | {'source': 'termux-battery-status'}
+
+
+def android_battery():
+    # Prefer the direct provider on supported Android versions. It avoids an
+    # extra app round trip and the Termux:API helper on this phone.
+    if info := battery_properties() or termux_battery():
+        print(json.dumps(info))
 
 
 HMX = tuple(f'nsphmx-{i}' for i in range(4))
@@ -178,7 +200,7 @@ class DeviceMonitor:
         self.battery_keys = {key: (file, scale) for key, file, scale in (
             ('percentage', 'capacity', 1), ('temperature', 'temp', 10),
             ('current', 'current_now', 1), ('voltage', 'voltage_now', 1),
-            ('power', 'power_now', 1),
+            ('power', 'power_now', 1), ('charge', 'charge_counter', 1),
         ) if number(self.battery_root / file) is not None}
         self.battery_status = read(self.battery_root / 'status') is not None
         self.battery = None
@@ -198,6 +220,7 @@ class DeviceMonitor:
             ('process_cpu_pct', '% of one CPU', '/proc/<child>/stat tick delta', 'measured'),
             ('battery_api_C', '°C', 'battery gauge or Android IPC', 'measured'),
             ('battery_pct', '%', 'battery gauge or Android IPC', 'reported'),
+            ('battery_charge_uAh', 'µAh', 'charge counter from battery gauge or Android IPC', 'reported'),
             ('battery_current_uA', 'µA', 'battery gauge or Android IPC', 'reported'),
             ('battery_voltage_uV', 'µV', 'battery gauge or Android IPC', 'reported'),
             ('battery_discharge_W', 'W', 'abs(battery current) × voltage while discharging', 'estimated'),
@@ -275,6 +298,8 @@ class DeviceMonitor:
                     self.latest_battery_at = now
                 except ValueError:
                     self.latest_battery = {}
+                if not self.latest_battery:
+                    self.next_battery = max(self.next_battery, now + 60)
             elif now - self.battery_started > 5:
                 self.close()
                 self.latest_battery = {}
@@ -381,7 +406,8 @@ class DeviceMonitor:
                 self.previous = now, ticks
         battery = self.battery_sample(now)
         for key, label in [('temperature', 'battery_api_C'), ('percentage', 'battery_pct'),
-                           ('current', 'battery_current_uA'), ('voltage', 'battery_voltage_uV')]:
+                           ('current', 'battery_current_uA'), ('voltage', 'battery_voltage_uV'),
+                           ('charge', 'battery_charge_uAh')]:
             if isinstance(battery.get(key), (int, float)) and math.isfinite(battery[key]):
                 values[label] = battery[key]
         state = str(battery.get('status', '')).upper()

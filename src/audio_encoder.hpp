@@ -13,6 +13,9 @@
 // which concatenates trimmed encoder frames FIRST, then merges+projects.
 
 #include "model_loader.hpp"
+#include "audio_adaptor.hpp"
+#include "mel.hpp"
+#include "whisper_encoder.hpp"
 
 #include <vector>
 
@@ -20,7 +23,7 @@ namespace mt {
 
 class AudioEncoder {
 public:
-    explicit AudioEncoder(ModelLoader& m);
+    explicit AudioEncoder(ModelLoader& m, bool fast_audio = false);
 
     // Encode 16 kHz mono samples to audio embeds, token-major flat
     // (out[k*hidden + h]). n_tokens is set to Sum(token_len) over all chunks.
@@ -28,9 +31,15 @@ public:
     // the check.
     std::vector<float> encode(const std::vector<float>& samples16k,
                               int& n_tokens, int hidden);
+    void release_audio();
 
 private:
     ModelLoader& m_;
+    WhisperMel mel_;
+    WhisperEncoder encoder_;
+    AudioAdaptor adaptor_;
+    bool fast_audio_;
+    std::vector<float> chunk_, features_, encoded_, concat_;
 };
 
 }  // namespace mt

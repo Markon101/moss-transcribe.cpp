@@ -87,6 +87,7 @@ if(MT_GGML_RUNTIME_DIR)
   if(ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$"
      AND (NOT CMAKE_CROSSCOMPILING OR CMAKE_SYSTEM_VERSION VERSION_GREATER_EQUAL 28))
     add_executable(moss-live-aaudio tools/termux/live_aaudio.cpp)
+    target_include_directories(moss-live-aaudio PRIVATE src)
     if(NOT CMAKE_CROSSCOMPILING)
       # Termux clang defaults to API 24. Only this optional helper needs 28.
       target_compile_options(moss-live-aaudio PRIVATE --target=aarch64-linux-android28)

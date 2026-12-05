@@ -1,3 +1,5 @@
+#include "live_process.hpp"
+
 #include <aaudio/AAudio.h>
 
 #include <cerrno>
@@ -19,10 +21,12 @@ static double monotonic_seconds() {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: moss-live-aaudio RATE CHANNELS PRESET_ID DEVICE_ID\n");
+    const bool ephemeral = argc == 6 && std::strcmp(argv[5], "--ephemeral") == 0;
+    if (argc != 5 && !ephemeral) {
+        std::fprintf(stderr, "usage: moss-live-aaudio RATE CHANNELS PRESET_ID DEVICE_ID [--ephemeral]\n");
         return 2;
     }
+    if (!mt::prepare_live_process(ephemeral)) return 1;
     int values[4];
     for (int i = 0; i < 4; ++i) {
         char* end = nullptr;

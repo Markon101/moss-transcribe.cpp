@@ -7,6 +7,7 @@
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <cstdint>
@@ -30,6 +31,7 @@ ggml_gallocr_t g_host_gallocr = nullptr;
 ggml_backend_sched_t g_sched = nullptr;
 bool g_require_htp = false;
 unsigned long g_graph_index = 0;
+thread_local GraphTiming* g_timing = nullptr;
 
 void cpu_threads(ggml_backend_t b) {
     int nt = 4;
@@ -185,6 +187,7 @@ void init() {
 // All tensors and outputs remain valid until the next call resets the
 // scheduler. The caller must download graph outputs before that next call.
 bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inputs) {
+    const auto placing = GraphTiming::tick();
     ggml_backend_sched_reset(g_sched);
     const int nn = ggml_graph_n_nodes(graph);
     for (int i = 0; i < nn; ++i) {
@@ -194,10 +197,14 @@ bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inpu
         if (node->view_src == nullptr && ggml_backend_supports_op(g_backend, node))
             ggml_backend_sched_set_tensor_backend(g_sched, node, g_backend);
     }
+    GraphTiming::add(&GraphTiming::placement_ms, placing);
+    const auto allocating = GraphTiming::tick();
     if (!ggml_backend_sched_alloc_graph(g_sched, graph)) {
         MT_LOGE("backend: HTP/CPU scheduler allocation failed");
         return false;
     }
+    GraphTiming::add(&GraphTiming::allocation_ms, allocating);
+    const auto checking = GraphTiming::tick();
     int htp = 0, cpu = 0, htp_mm = 0, cpu_mm = 0, htp_flash = 0, cpu_flash = 0;
     for (int i = 0; i < nn; ++i) {
         ggml_tensor* node = ggml_graph_node(graph, i);
@@ -217,9 +224,21 @@ bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inpu
         MT_LOGE("backend: graph has matrix products but none assigned to HTP; refusing CPU-only execution");
         return false;
     }
+    if (g_timing) {
+        ++g_timing->graphs;
+        g_timing->htp_ops += htp;
+        g_timing->cpu_ops += cpu;
+        g_timing->flash_ops += htp_flash;
+        g_timing->splits += ggml_backend_sched_get_n_splits(g_sched);
+        g_timing->htp_workspace = ggml_backend_sched_get_buffer_size(g_sched, g_backend);
+        g_timing->cpu_workspace = ggml_backend_sched_get_buffer_size(g_sched, g_cpu);
+    }
+    GraphTiming::add(&GraphTiming::placement_ms, checking);
     if (set_inputs) set_inputs();
+    const auto executing = GraphTiming::tick();
     // The synchronous scheduler API waits for all its backends before it returns.
     const auto status = ggml_backend_sched_graph_compute(g_sched, graph);
+    GraphTiming::add(&GraphTiming::execute_ms, executing);
     if (const char* path = std::getenv("MTD_PLACEMENT_TRACE")) {
         FILE* fp = std::fopen(path, "a");
         if (!fp) { MT_LOGE("backend: cannot write placement trace"); return false; }
@@ -237,6 +256,43 @@ bool scheduled_compute(ggml_cgraph* graph, const std::function<void()>& set_inpu
 }
 
 }  // namespace
+
+GraphTiming::GraphTiming(bool enabled) : enabled_(enabled) {
+    if (enabled_) g_timing = this;
+}
+
+GraphTiming::~GraphTiming() {
+    if (!enabled_) return;
+    g_timing = nullptr;
+    MT_LOGI("time graph: build=%.3f ms placement=%.3f ms allocation=%.3f ms "
+            "upload=%.3f ms execute_sync=%.3f ms read=%.3f ms graphs=%zu "
+            "htp_ops=%zu cpu_ops=%zu htp_flash=%zu splits=%zu "
+            "htp_workspace=%zu cpu_workspace=%zu input_bytes=%zu read_bytes=%zu",
+            build_ms, placement_ms, allocation_ms, upload_ms, execute_ms, read_ms, graphs,
+            htp_ops, cpu_ops, flash_ops, splits, htp_workspace, cpu_workspace, upload_bytes, read_bytes);
+}
+
+GraphTiming::Clock::time_point GraphTiming::tick() {
+    return g_timing ? Clock::now() : Clock::time_point{};
+}
+
+void GraphTiming::add(double GraphTiming::*field, Clock::time_point since) {
+    if (g_timing) g_timing->*field += std::chrono::duration<double, std::milli>(Clock::now() - since).count();
+}
+
+void upload_tensor(ggml_tensor* tensor, const void* data, size_t bytes) {
+    const auto started = GraphTiming::tick();
+    ggml_backend_tensor_set(tensor, data, 0, bytes);
+    if (g_timing) g_timing->upload_bytes += bytes;
+    GraphTiming::add(&GraphTiming::upload_ms, started);
+}
+
+void read_tensor(const ggml_tensor* tensor, void* data, size_t bytes) {
+    const auto started = GraphTiming::tick();
+    ggml_backend_tensor_get(tensor, data, 0, bytes);
+    if (g_timing) g_timing->read_bytes += bytes;
+    GraphTiming::add(&GraphTiming::read_ms, started);
+}
 
 ggml_backend_t backend() {
     std::call_once(g_once, init);
@@ -279,13 +335,23 @@ bool compute_graph_with_inputs(ggml_cgraph* graph,
     const auto allocator = host ? g_host_gallocr : g_gallocr;
     if (!allocator) return false;
     // Allocate first: input + intermediate tensors get their backend buffers.
+    const auto allocating = GraphTiming::tick();
     if (!ggml_gallocr_alloc_graph(allocator, graph)) {
         MT_LOGE("backend: gallocr_alloc_graph failed");
         return false;
     }
+    GraphTiming::add(&GraphTiming::allocation_ms, allocating);
+    if (g_timing) {
+        ++g_timing->graphs;
+        g_timing->cpu_workspace = std::max(g_timing->cpu_workspace, ggml_gallocr_get_buffer_size(allocator, 0));
+        if (ggml_backend_is_cpu(b)) g_timing->cpu_ops += ggml_graph_n_nodes(graph);
+    }
     // Now the input leaves have real (possibly device) buffers — upload data.
     if (set_inputs) set_inputs();
-    return ggml_backend_graph_compute(b, graph) == GGML_STATUS_SUCCESS;
+    const auto executing = GraphTiming::tick();
+    const auto status = ggml_backend_graph_compute(b, graph);
+    GraphTiming::add(&GraphTiming::execute_ms, executing);
+    return status == GGML_STATUS_SUCCESS;
 }
 
 ggml_backend_buffer_t allocate_ctx_tensors(ggml_context* ctx) {
@@ -342,7 +408,7 @@ bool read_tensor_f32(const struct ggml_tensor* t, std::vector<float>* out) {
     out->resize((size_t)n);
     // ggml_backend_tensor_get takes a const tensor and issues one DtoH copy
     // (a plain memcpy on CPU backends).
-    ggml_backend_tensor_get(t, out->data(), 0, (size_t)n * sizeof(float));
+    read_tensor(t, out->data(), (size_t)n * sizeof(float));
     return true;
 }
 

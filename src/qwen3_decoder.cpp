@@ -18,6 +18,8 @@ Qwen3Decoder::~Qwen3Decoder() {
 }
 
 bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
+    using Clock = std::chrono::steady_clock;
+    const auto started = Clock::now();
     m_        = &m;
     max_seq_  = max_seq;
     past_len_ = 0;
@@ -69,6 +71,7 @@ bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
 
     // Persistent device-resident K/V cache: 2 tensors per layer,
     // [head_dim, n_kv_heads, max_seq, 1].
+    const auto cache_started = Clock::now();
     const int L = hp_.n_layers;
     kv_ctx_ = make_ctx(ggml_tensor_overhead() * (size_t)(2 * L) + 1024, /*no_alloc=*/true);
     if (!kv_ctx_) return false;
@@ -83,11 +86,19 @@ bool Qwen3Decoder::load(const ModelLoader& m, int max_seq) {
     kv_buffer_ = allocate_ctx_tensors(kv_ctx_.get());
     if (!kv_buffer_) { MT_LOGE("Qwen3Decoder: KV cache alloc failed"); return false; }
 
+    const auto cache_allocated = Clock::now();
+
     // Reused metadata-ctx buffer for every run() graph (avoids a big malloc
     // per step). Sized to the node budget.
     scratch_.resize(ggml_tensor_overhead() * 2 * 4096
                   + ggml_graph_overhead_custom(4096, false)
                   + (1u << 20));
+    if (std::getenv("MTD_TIMING")) {
+        using Millis = std::chrono::duration<double, std::milli>;
+        MT_LOGI("time decoder initialization: weights=%.3f ms kv_alloc=%.3f ms scratch=%.3f ms kv_bytes=%zu",
+                Millis(cache_started - started).count(), Millis(cache_allocated - cache_started).count(),
+                Millis(Clock::now() - cache_allocated).count(), ggml_backend_buffer_get_size(kv_buffer_));
+    }
     return true;
 }
 
@@ -108,6 +119,7 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
         return false;
     }
 
+    const auto building = GraphTiming::tick();
     auto cctx = make_ctx_buf(scratch_.data(), scratch_.size(), /*no_alloc=*/true);
     struct ggml_context* ctx = cctx.get();
 
@@ -147,12 +159,12 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
 
     const float ninf = -std::numeric_limits<float>::infinity();
     auto set_inputs = [&]() {
-        ggml_backend_tensor_set(x, embeds.data(), 0, (size_t)H * T * sizeof(float));
+        upload_tensor(x, embeds.data(), (size_t)H * T * sizeof(float));
 
         std::vector<int32_t> p(T);
         for (int i = 0; i < T; ++i) p[i] = past + i;
         if (other) p[1] = other->past_len_;
-        ggml_backend_tensor_set(pos, p.data(), 0, (size_t)T * sizeof(int32_t));
+        upload_tensor(pos, p.data(), (size_t)T * sizeof(int32_t));
 
         if (mask) {
             // mask[query i][key j]: attend iff key j <= query abs pos past+i.
@@ -163,13 +175,14 @@ bool Qwen3Decoder::run(const std::vector<float>& embeds, int T,
             if (hp_.use_flash_attn) {
                 std::vector<ggml_fp16_t> half(mvec.size());
                 ggml_fp32_to_fp16_row(mvec.data(), half.data(), mvec.size());
-                ggml_backend_tensor_set(mask, half.data(), 0, half.size() * sizeof(ggml_fp16_t));
+                upload_tensor(mask, half.data(), half.size() * sizeof(ggml_fp16_t));
             } else {
-                ggml_backend_tensor_set(mask, mvec.data(), 0, mvec.size() * sizeof(float));
+                upload_tensor(mask, mvec.data(), mvec.size() * sizeof(float));
             }
         }
     };
 
+    GraphTiming::add(&GraphTiming::build_ms, building);
     if (!compute_graph_with_inputs(gf, set_inputs)) return false;
 
     if (!read_tensor_f32(y, out_hidden)) return false;
@@ -242,6 +255,7 @@ bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vec
     const int H = hp_.hidden;
     if (hidden_row.size() < static_cast<size_t>(H) * rows || !token_embd_) return false;
 
+    const auto building = GraphTiming::tick();
     // token_embd_ ne=[hidden, vocab]; mul_mat with [hidden,1] -> [vocab,1].
     size_t buf_sz = ggml_tensor_overhead() * 8 + ggml_graph_overhead() + (1u << 16);
     std::vector<uint8_t> buf(buf_sz);
@@ -258,9 +272,10 @@ bool Qwen3Decoder::project_logits(const std::vector<float>& hidden_row, std::vec
     ggml_build_forward_expand(gf, logits);
 
     auto set_inputs = [&]() {
-        ggml_backend_tensor_set(hin, hidden_row.data(), 0, ggml_nbytes(hin));
+        upload_tensor(hin, hidden_row.data(), ggml_nbytes(hin));
     };
     const auto target = htp_enabled() ? GraphTarget::Host : GraphTarget::Primary;
+    GraphTiming::add(&GraphTiming::build_ms, building);
     if (!compute_graph_with_inputs(gf, set_inputs, target)) return false;
     if (selected) {
         if (!ggml_backend_buffer_is_host(logits->buffer) || !ggml_is_contiguous(logits)) return false;

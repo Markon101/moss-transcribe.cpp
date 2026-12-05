@@ -8,6 +8,7 @@
 | Follow tensor placement, encoder fusion, decoder packing and cache ownership | [HTP backend implementation](HTP_BACKEND.md) |
 | Find the latest performance experiments, device telemetry and Snapdragon references | [Performance experiments](PERFORMANCE.md) |
 | Review transcript parity, benchmark brackets and controls | [Device validation](HTP_VALIDATION.md) |
+| Run and validate low-latency or ephemeral microphone transcription | [Live microphone guide](LIVE_MICROPHONE.md) and [second engineering pass](LIVE_OPTIMIZATION_PASS_2.md) |
 | Convert or inspect checkpoints | [Model conversion](conversion.md) |
 
 ## Where to implement changes

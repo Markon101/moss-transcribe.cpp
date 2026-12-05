@@ -12,6 +12,7 @@ import threading
 import time
 
 from termux_audio import ffmpeg_environment
+from termux_ipc import run_termux_api
 from transcribe_links import SAMPLE_RATE
 
 PRESETS = {'mic': 1, 'recognition': 6, 'communication': 7, 'unprocessed': 9}
@@ -63,10 +64,10 @@ class PCMSource:
             if self.close_owner:
                 self.close_owner()
 
-    def verify(self, started):
+    def verify(self, started, stopper=None):
         """Keep the startup samples for the pipeline, including its first speech."""
         end = time.monotonic() + (8 if self.name == 'termux-api' else 4)
-        while time.monotonic() < end:
+        while time.monotonic() < end and not (stopper and stopper.is_set()):
             data = self.read()
             if data == b'':
                 raise ValueError(f'{self.name} exited before delivering microphone PCM')
@@ -74,7 +75,7 @@ class PCMSource:
                 if self.first_read_s is None:
                     self.first_read_s = time.monotonic() - started
                 self.initial.extend(data)
-                if any(self.initial):
+                if any(data):
                     return
         raise ValueError(f'{self.name} did not deliver nonzero PCM (check the Android microphone permission and mute switch)')
 
@@ -200,8 +201,7 @@ class APISource(PCMSource):
 
     @staticmethod
     def api(*args):
-        result = subprocess.run(['termux-microphone-record', *args], timeout=4,
-                                capture_output=True, text=True)
+        result = run_termux_api(['termux-microphone-record', *args], timeout=4)
         if result.returncode:
             raise ValueError((result.stderr or result.stdout).strip() or 'Termux:API command failed')
         return result.stdout
@@ -270,7 +270,16 @@ class APISource(PCMSource):
             self.encoded.unlink(missing_ok=True)
 
 
-def open_source(args, folder, log, failures):
+def open_aaudio(args, log):
+    command = [str(args.build / 'moss-live-aaudio'), str(SAMPLE_RATE), '1',
+               str(PRESETS[args.preset]), str(args.device_id)]
+    if args.ephemeral:
+        command.append('--ephemeral')
+    env = os.environ | {'MTD_LIVE_PARENT_PID': str(os.getpid())}
+    return launch_pcm('aaudio', command, log, env)
+
+
+def open_source(args, folder, log, failures, stopper=None):
     if args.input_pcm is not None:
         pipe = sys.stdin.buffer if str(args.input_pcm) == '-' else args.input_pcm.open('rb')
         return PCMSource('input-pcm', source=pipe)
@@ -281,23 +290,27 @@ def open_source(args, folder, log, failures):
         elif args.pulse_source:
             choices = ['pulse', 'sox']
         else:
-            choices = ['aaudio', 'pulse', 'sox', 'termux-api']
+            choices = ['aaudio', 'pulse', 'sox']
+            if not args.ephemeral:
+                choices.append('termux-api')
     for name in choices:
         started = time.monotonic()
         source = None
         try:
             if name == 'aaudio':
-                executable = args.build / 'moss-live-aaudio'
-                source = launch_pcm(name, [str(executable), str(SAMPLE_RATE), '1',
-                                    str(PRESETS[args.preset]), str(args.device_id)], log)
+                source = open_aaudio(args, log)
             elif name == 'termux-api':
+                if args.ephemeral:
+                    raise ValueError('Termux:API capture requires an audio file')
                 source = APISource(folder, log)
             else:
                 source = pulse_input(args, log, sox=name == 'sox')
-            source.verify(started)
+            source.verify(started, stopper)
             return source
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             failures.append(f'{name} — {error}')
             if source:
                 source.close()
+        if stopper and stopper.is_set():
+            break
     raise ValueError('Microphone capture failed. ' + '; '.join(failures))

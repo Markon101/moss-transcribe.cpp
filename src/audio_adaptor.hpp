@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 #include <vector>
 #include "model_loader.hpp"
 #include <ggml.h>
@@ -13,11 +14,12 @@ class AudioAdaptor {
 public:
     explicit AudioAdaptor(ModelLoader& m);
     void apply(const std::vector<float>& enc, int T, int D,
-               std::vector<float>& out, int& N, int& H) const;
+               std::vector<float>& out, int& N, int& H);
 
 private:
     int merge_, in_dim_, hidden_;
     float eps_;
+    std::vector<uint8_t> scratch_;
     ggml_tensor *fc1_w_, *fc1_b_, *fc2_w_, *fc2_b_, *ln_w_, *ln_b_;
 };
 

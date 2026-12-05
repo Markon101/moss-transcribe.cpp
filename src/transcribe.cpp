@@ -26,21 +26,34 @@ static std::string strip(const std::string& s) {
 
 using Clock = std::chrono::steady_clock;
 
+static double milliseconds(Clock::duration duration) {
+    return std::chrono::duration<double, std::milli>(duration).count();
+}
+
 static bool prepare_clip(ModelLoader& m, const std::vector<float>& samples, Tokenizer& tok,
-                         std::vector<float>& fused, int& seq, Clock::time_point& encoded) {
+                         std::vector<float>& fused, int& seq, Clock::time_point& encoded,
+                         AudioEncoder* audio = nullptr, bool tokenizer_ready = false,
+                         bool allow_disk_cache = true, bool fast_audio = false) {
     const Config& c = m.config();
     const int hidden = c.text_hidden;
 
     // 2. Audio front end -> audio_embeds [hidden x n_tokens].
     int n_tokens = 0;
     std::vector<float> audio_embeds;
-    const auto cache = audio_cache_path(samples, m.audio_cache_identity());
+    const bool timing = std::getenv("MTD_TIMING") != nullptr;
+    const auto cache = allow_disk_cache ? audio_cache_path(samples, m.audio_cache_identity()) : std::string{};
     if (read_audio_cache(cache, hidden, audio_embeds)) {
         n_tokens = static_cast<int>(audio_embeds.size() / hidden);
         MT_LOGI("audio cache: hit");
     } else {
-        AudioEncoder aenc(m);
-        audio_embeds = aenc.encode(samples, n_tokens, hidden);
+        if (audio) {
+            audio_embeds = audio->encode(samples, n_tokens, hidden);
+        } else {
+            const auto started = Clock::now();
+            AudioEncoder local(m, fast_audio);
+            if (timing) MT_LOGI("time audio initialization: %.3f ms", milliseconds(Clock::now() - started));
+            audio_embeds = local.encode(samples, n_tokens, hidden);
+        }
         if (!cache.empty() && n_tokens > 0 && !audio_embeds.empty()) {
             write_audio_cache(cache, audio_embeds);
             MT_LOGI("audio cache: miss");
@@ -54,7 +67,11 @@ static bool prepare_clip(ModelLoader& m, const std::vector<float>& samples, Toke
     encoded = Clock::now();
 
     // 3. Tokenizer + input_ids (prompt with time-marker-interleaved audio span).
-    if (!tok.load(m)) { MT_LOGE("transcribe_pcm16k: tokenizer load failed"); return false; }
+    if (!tokenizer_ready) {
+        const auto started = Clock::now();
+        if (!tok.load(m)) { MT_LOGE("transcribe_pcm16k: tokenizer load failed"); return false; }
+        if (timing) MT_LOGI("time tokenizer initialization: %.3f ms", milliseconds(Clock::now() - started));
+    }
     std::vector<int32_t> input_ids =
         build_input_ids(tok, c, c.default_prompt, n_tokens);
     if (input_ids.empty()) { MT_LOGE("transcribe_pcm16k: build_input_ids empty"); return false; }
@@ -97,6 +114,69 @@ std::string transcribe_pcm16k(ModelLoader& m, const std::vector<float>& samples,
     // 6. Decode (skips special tokens, dropping the trailing EOS) + strip.
     std::string text = tok.decode(new_ids);
     return strip(text);
+}
+
+LiveTranscriber::LiveTranscriber(ModelLoader& model, bool fast_audio, bool reuse, bool allow_disk_cache)
+    : model_(model), fast_audio_(fast_audio), reuse_(reuse), allow_disk_cache_(allow_disk_cache) {}
+
+bool LiveTranscriber::transcribe(const std::vector<float>& samples, int max_new, std::string& text) {
+    const bool timing = std::getenv("MTD_TIMING") != nullptr;
+    GraphTiming graphs(timing);
+    const auto started = Clock::now();
+    if (reuse_ && !audio_) {
+        audio_ = std::make_unique<AudioEncoder>(model_, fast_audio_);
+        if (timing) MT_LOGI("time audio initialization: %.3f ms", milliseconds(Clock::now() - started));
+    }
+    Tokenizer local_tokenizer;
+    if (reuse_ && !tokenizer_) {
+        const auto since = Clock::now();
+        auto tokenizer = std::make_unique<Tokenizer>();
+        if (!tokenizer->load(model_)) return false;
+        tokenizer_ = std::move(tokenizer);
+        if (timing) MT_LOGI("time tokenizer initialization: %.3f ms", milliseconds(Clock::now() - since));
+    }
+    Tokenizer& tok = tokenizer_ ? *tokenizer_ : local_tokenizer;
+    std::vector<float> fused;
+    int seq = 0;
+    Clock::time_point encoded;
+    const bool clip_ready = prepare_clip(model_, samples, tok, fused, seq, encoded, audio_.get(),
+                                         tokenizer_ != nullptr, allow_disk_cache_, fast_audio_);
+    if (audio_ && !allow_disk_cache_) audio_->release_audio();
+    if (!clip_ready) return false;
+
+    Qwen3Decoder local_decoder;
+    const int needed = seq + max_new + 16;
+    const auto prompted = Clock::now();
+    if (reuse_ && needed > decoder_capacity_) {
+        // Round up in small blocks. The maximum legal window and token cap
+        // bound the high-water allocation without paying for them up front.
+        decoder_.reset();
+        decoder_capacity_ = 0;
+        auto decoder = std::make_unique<Qwen3Decoder>();
+        const int capacity = ((needed + 127) / 128) * 128;
+        if (!decoder->load(model_, capacity)) return false;
+        decoder_capacity_ = capacity;
+        decoder_ = std::move(decoder);
+    }
+    if (!reuse_ && !local_decoder.load(model_, needed)) return false;
+    const auto prepared = Clock::now();
+    if (timing) {
+        MT_LOGI("time live prepare: audio_and_startup=%.3f ms prompt=%.3f ms decoder_setup=%.3f ms kv_positions=%d",
+                milliseconds(encoded - started), milliseconds(prompted - encoded),
+                milliseconds(prepared - prompted), decoder_ ? decoder_capacity_ : needed);
+    }
+    Qwen3Decoder& dec = decoder_ ? *decoder_ : local_decoder;
+    // prefill_last resets the cache before building a new causal prefix.
+    const auto ids = greedy_generate(dec, model_, fused, seq, max_new, model_.config().eos_token_id);
+    if (ids.empty()) return false;
+    const auto generated = Clock::now();
+    text = strip(tok.decode(ids));
+    if (timing) {
+        MT_LOGI("time live generate: generate=%.3f ms detokenize=%.3f ms prompt_tokens=%d output_tokens=%zu stop=%s",
+                milliseconds(generated - prepared), milliseconds(Clock::now() - generated),
+                seq, ids.size(), ids.back() == model_.config().eos_token_id ? "eos" : "cap");
+    }
+    return true;
 }
 
 std::string transcribe_wav(ModelLoader& m, const std::string& wav_path, int max_new,

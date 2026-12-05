@@ -3,7 +3,7 @@
 from array import array
 from collections import deque
 import ctypes as C
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import math
 import re
 import threading
@@ -21,6 +21,7 @@ class VoiceDetector:
         self.mode = mode
         self.threshold = (32768 * 10 ** (dbfs / 20)) ** 2
         self.handle = None
+        self.sensitivity = sensitivity
         if mode in ('auto', 'webrtc'):
             try:
                 self.lib = C.CDLL('libwebrtc-audio-processing-2.so')
@@ -31,15 +32,20 @@ class VoiceDetector:
                 self.lib.WebRtcVad_set_mode.argtypes = (C.c_void_p, C.c_int)
                 self.lib.WebRtcVad_Process.argtypes = (C.c_void_p, C.c_int, C.c_void_p, C.c_size_t)
                 self.handle = self.lib.WebRtcVad_Create()
-                if (not self.handle or self.lib.WebRtcVad_Init(self.handle) != 0
-                        or self.lib.WebRtcVad_set_mode(self.handle, sensitivity) != 0):
-                    raise ValueError('WebRTC rejected the requested VAD mode')
+                if not self.handle:
+                    raise ValueError('WebRTC could not allocate VAD state')
+                self.reset()
                 self.mode = 'webrtc'
             except (OSError, AttributeError, ValueError) as error:
                 self.close()
                 if mode == 'webrtc':
                     raise ValueError(f'WebRTC VAD unavailable: {error}') from error
                 self.mode = 'energy'
+
+    def reset(self):
+        if self.handle and (self.lib.WebRtcVad_Init(self.handle) != 0
+                            or self.lib.WebRtcVad_set_mode(self.handle, self.sensitivity) != 0):
+            raise ValueError('WebRTC rejected the requested VAD mode')
 
     def voiced(self, pcm):
         if self.mode == 'off':
@@ -67,6 +73,12 @@ class Chunk:
     new_start: int
     pcm: bytes
     queued_at: float
+    voice_at: float
+    continuing: bool
+    voiced_spans: tuple = ()
+
+    def without_pcm(self):
+        return replace(self, pcm=b'')
 
 
 class ChunkQueue:
@@ -118,32 +130,48 @@ class Segmenter:
         self.overlap = rounded_frames(args.overlap_seconds)
         self.silence = rounded_frames(args.silence_seconds)
         self.preroll = rounded_frames(0.24)
-        self.min_voiced = rounded_frames(0.12)
+        self.min_voiced = max(1, rounded_frames(args.min_voiced_seconds))
+        self.tail = (None if args.speech_tail_seconds is None
+                     else rounded_frames(args.speech_tail_seconds))
+        self.profile = args.profile_stages
+        self.track_spans = args.timestamp_vad_margin is not None
+        self.vad_s = self.segment_s = 0.0
+        self.trimmed_samples = 0
         self.ring = deque(maxlen=self.limit // FRAME_SAMPLES + 1)
         self.pending = bytearray()
         self.cursor = self.voiced_samples = self.number = self.skipped = 0
         self.start = None
         self.last_voice_end = 0
+        self.last_voice_at = 0.0
         self.last_window_end = 0
 
     def feed(self, data):
+        started = time.monotonic() if self.profile else 0
+        vad_before = self.vad_s
         self.pending.extend(data)
         complete = len(self.pending) // FRAME_BYTES * FRAME_BYTES
         for offset in range(0, complete, FRAME_BYTES):
             self.frame(bytes(self.pending[offset:offset + FRAME_BYTES]))
         del self.pending[:complete]
+        if self.profile:
+            self.segment_s += time.monotonic() - started - (self.vad_s - vad_before)
 
     def frame(self, pcm):
         start = self.cursor
         self.cursor += len(pcm) // 2
+        started = time.monotonic() if self.profile else 0
         voice = self.detector.voiced(pcm)
+        if self.profile:
+            self.vad_s += time.monotonic() - started
         self.ring.append((start, pcm, voice))
         if voice:
             self.voiced_samples += len(pcm) // 2
             self.last_voice_end = self.cursor
+            self.last_voice_at = time.monotonic()
             if self.start is None:
                 self.start = max(self.last_window_end, start - self.preroll)
         if self.start is None:
+            self.prune_preroll()
             return
         quiet = self.cursor - self.last_voice_end >= self.silence
         full = self.cursor - self.start >= self.limit
@@ -161,12 +189,42 @@ class Segmenter:
             required = min(required, FRAME_SAMPLES)
         if voice >= required:
             self.number += 1
-            self.emit(Chunk(self.number, self.start, self.cursor, newest,
-                            b''.join(frame[1] for frame in frames), time.monotonic()))
+            end = self.cursor
+            if not continuing and self.tail is not None:
+                end = min(end, self.last_voice_end + self.tail)
+                self.trimmed_samples += self.cursor - end
+            self.emit(Chunk(self.number, self.start, end, newest,
+                            b''.join(pcm for start, pcm, _ in frames if start < end),
+                            time.monotonic(), self.last_voice_at, continuing,
+                            self.voiced_spans(frames, end) if self.track_spans else ()))
         elif self.cursor > newest:
             self.skipped += 1
         self.last_window_end = self.cursor
         self.start = self.cursor - self.overlap if continuing else None
+        if continuing:
+            while self.ring and self.ring[0][0] < self.start:
+                self.ring.popleft()
+        else:
+            self.prune_preroll()
+
+    @staticmethod
+    def voiced_spans(frames, end):
+        spans = []
+        for start, pcm, voiced in frames:
+            if start >= end:
+                break
+            if voiced:
+                stop = min(end, start + len(pcm) // 2)
+                if spans and start == spans[-1][1]:
+                    spans[-1] = spans[-1][0], stop
+                else:
+                    spans.append((start, stop))
+        return tuple(spans)
+
+    def prune_preroll(self):
+        keep_from = max(self.cursor - self.preroll, self.last_window_end)
+        while self.ring and self.ring[0][0] < keep_from:
+            self.ring.popleft()
 
     def finish(self):
         remaining = len(self.pending) // 2 * 2
@@ -174,10 +232,20 @@ class Segmenter:
             self.frame(bytes(self.pending[:remaining]))
         if self.start is not None and self.cursor > self.last_window_end:
             self.enqueue(final=True)
+        self.pending.clear()
+        self.ring.clear()
+        self.start = None
+
+    def discontinuity(self):
+        self.finish()
+        self.last_window_end = self.cursor
+        self.detector.reset()
 
 
 class Deduplicator:
-    def __init__(self):
+    def __init__(self, timestamp_vad_margin=None):
+        self.timestamp_vad_margin = timestamp_vad_margin
+        self.unsupported_segments = 0
         self.window_end = 0
         self.tail = deque(maxlen=28)
         self.last_text_end = 0.0
@@ -199,6 +267,13 @@ class Deduplicator:
                 continue
             text = row['text'].strip()
             if not text:
+                continue
+            margin = self.timestamp_vad_margin
+            if margin is not None and not any(
+                voice_start < (end + margin) * SAMPLE_RATE and voice_end > (start - margin) * SAMPLE_RATE
+                for voice_start, voice_end in chunk.voiced_spans
+            ):
+                self.unsupported_segments += 1
                 continue
             removed = 0
             words = list(WORDS.finditer(text))
@@ -227,3 +302,6 @@ class Deduplicator:
             yield {'start': round(start, 3), 'end': round(end, 3), 'text': text,
                    'speaker': speaker, 'deduplicated_words': removed}
         self.window_end = chunk.end
+        if not chunk.continuing:
+            self.tail.clear()
+            self.last_text_end = 0.0

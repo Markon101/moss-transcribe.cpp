@@ -228,6 +228,9 @@ class SessionLog:
         self.metadata = {}
         self.stats = {}
         self.batches = []
+        self.batch_count = self.batch_failed = 0
+        self.batch_audio = self.batch_wall = 0.0
+        self.live_end = {}
         self.warnings = set()
         self.unavailable = {}
         self.cooling = {}
@@ -278,8 +281,16 @@ class SessionLog:
         elif kind == 'sample':
             self.record_sample(row)
         elif kind == 'batch_end':
-            self.batches.append(row['status'])
+            status = row['status']
+            self.batch_count += 1
+            self.batch_failed += bool(status.get('child_exit') or status.get('stop_reason'))
+            self.batch_audio += status.get('audio_s', 0)
+            self.batch_wall += status.get('wall_s', 0)
+            if self.scope != 'live':
+                self.batches.append(status)
             self.csv_file.flush()
+        elif kind == 'live_end':
+            self.live_end = row
 
     def record_sample(self, row):
         values = row['metrics']
@@ -375,16 +386,19 @@ class SessionLog:
                         print(f'Observatory log could not be flushed: {error}', file=sys.stderr)
 
     def headline(self):
-        audio = sum(s.get('audio_s', 0) for s in self.batches)
-        wall = sum(s.get('wall_s', 0) for s in self.batches)
-        failed = sum(bool(s.get('child_exit') or s.get('stop_reason')) for s in self.batches)
+        audio, wall, failed = self.batch_audio, self.batch_wall, self.batch_failed
         throughput = f'{audio/wall:.2f}× · RTF {wall/audio:.3f}' if audio and wall else 'throughput unavailable'
-        coverage = min(1, self.energy_s / wall) if wall else 0
+        coverage_wall = time.monotonic() - self.started if self.scope == 'live' else wall
+        coverage = min(1, self.energy_s / coverage_wall) if coverage_wall else 0
         energy = (f'~{self.energy_J:.1f} J battery discharge, {self.energy_s:.1f}s covered ({coverage:.0%})'
                   if self.energy_s else 'Battery energy unavailable')
-        if audio and coverage >= 0.8 and not failed:
-            energy += f' · ~{self.energy_J * 60 / audio:.2f} J/audio min over observed intervals'
-        throughput = (f'{len(self.batches)} batches ({failed} failed) · {audio:.2f}s audio · '
+        if coverage >= 0.8 and not failed:
+            energy_audio = self.live_end.get('recorded_audio_s', 0) if self.scope == 'live' else audio
+            if energy_audio:
+                energy += f' · ~{self.energy_J * 60 / energy_audio:.2f} J/audio min over observed intervals'
+            if voiced := self.live_end.get('voiced_audio_s'):
+                energy += f' · ~{self.energy_J * 60 / voiced:.2f} J/VAD-voiced min'
+        throughput = (f'{self.batch_count} batches ({failed} failed) · {audio:.2f}s audio · '
                       f'{wall:.2f}s inference wall · {throughput}')
         return throughput, energy
 

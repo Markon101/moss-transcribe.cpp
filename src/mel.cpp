@@ -1,6 +1,8 @@
 #include "mel.hpp"
 #include "fft.hpp"  // mt::rfft (vendored; power-of-2 only, kept for future use)
 #include "ggml-backend.h"
+#include "common.hpp"
+#include <chrono>
 #include <cmath>
 #include <algorithm>
 #include <cstdlib>
@@ -13,6 +15,9 @@
 namespace mt {
 
 WhisperMel::WhisperMel(const ModelLoader& m) {
+    using Clock = std::chrono::steady_clock;
+    const bool timing = std::getenv("MTD_TIMING") != nullptr;
+    const auto started = Clock::now();
     const auto& c = m.config();
     n_fft_ = c.feat_n_fft;
     hop_   = c.feat_hop;
@@ -43,6 +48,7 @@ WhisperMel::WhisperMel(const ModelLoader& m) {
     // mel_filters: conceptually (n_mels, n_bins) row-major. Read the raw f32
     // bytes off the backend buffer and reorder into fb_[mel*n_bins + bin],
     // handling either ggml `ne` orientation.
+    const auto filter_started = Clock::now();
     fb_.assign((size_t)n_mels_ * n_bins_, 0.0f);
     ggml_tensor* t = m.tensor("mel_filters");
     if (t) {
@@ -62,10 +68,15 @@ WhisperMel::WhisperMel(const ModelLoader& m) {
                     fb_[(size_t)mel * n_bins_ + bin] = raw[(size_t)bin * n_mels_ + mel];
         }
     }
+    if (timing) {
+        using Millis = std::chrono::duration<double, std::milli>;
+        MT_LOGI("time mel initialization: tables=%.3f ms filters=%.3f ms",
+                Millis(filter_started - started).count(), Millis(Clock::now() - filter_started).count());
+    }
 }
 
 void WhisperMel::compute(const std::vector<float>& samples, std::vector<float>& out,
-                         int& n_mels, int& n_frames) const {
+                         int& n_mels, int& n_frames, bool skip_zero_frames) {
     n_mels = n_mels_;
     n_frames = nb_max_frames_;
 
@@ -74,13 +85,23 @@ void WhisperMel::compute(const std::vector<float>& samples, std::vector<float>& 
     // and yields exactly nb_max_frames frames (dropping the trailing frame).
     const int pad = n_fft_ / 2;
     const int64_t N = (int64_t)samples.size();
-    std::vector<float> x((size_t)N + 2 * pad);
+    reflected_.resize((size_t)N + 2 * pad);
+    auto& x = reflected_;
     for (int i = 0; i < pad; ++i) x[i] = samples[pad - i];
     for (int64_t i = 0; i < N; ++i) x[(size_t)pad + i] = samples[(size_t)i];
     for (int i = 0; i < pad; ++i)
         x[(size_t)pad + N + i] = samples[(size_t)(N - 2 - i)];
 
-    out.assign((size_t)n_mels_ * n_frames, 0.0f);
+    // For a zero STFT frame every power and mel bin is exactly zero,
+    // so the log floor is log10(1e-10) == -10. Keep the full frame
+    // count and global normalization, including padding and reflection.
+    out.assign((size_t)n_mels_ * n_frames, skip_zero_frames ? -10.0f : 0.0f);
+    int active_frames = n_frames;
+    if (skip_zero_frames) {
+        const auto tail = std::find_if(x.rbegin(), x.rend(), [](float value) { return value != 0.0f; });
+        const size_t span = x.rend() - tail;
+        active_frames = std::min(n_frames, static_cast<int>((span + hop_ - 1) / hop_));
+    }
     // Each STFT frame writes distinct output elements. Keep the same
     // reductions within a frame and normalize after all frames are ready.
     const auto compute_frames = [&](int first, int last) {
@@ -89,6 +110,9 @@ void WhisperMel::compute(const std::vector<float>& samples, std::vector<float>& 
 
         for (int t = first; t < last; ++t) {
             const int start = t * hop_;
+            if (skip_zero_frames &&
+                std::all_of(x.data() + start, x.data() + start + n_fft_,
+                            [](float value) { return value == 0.0f; })) continue;
             for (int n = 0; n < n_fft_; ++n) frame[n] = x[(size_t)start + n] * window_[n];
 
             // Power spectrum |rfft(frame)|^2 over n_bins bins (computed once/frame).
@@ -116,18 +140,18 @@ void WhisperMel::compute(const std::vector<float>& samples, std::vector<float>& 
 
     const char* threads = std::getenv("MTD_MEL_THREADS");
     const long requested = threads ? std::strtol(threads, nullptr, 10) : 1;
-    const int workers = std::min(n_frames, static_cast<int>(std::clamp(requested, 1L, 8L)));
+    const int workers = std::min(active_frames, static_cast<int>(std::clamp(requested, 1L, 8L)));
     if (workers <= 1) {
-        compute_frames(0, n_frames);
+        compute_frames(0, active_frames);
     } else {
         std::vector<std::future<void>> tasks;
         tasks.reserve(workers - 1);
         for (int worker = 1; worker < workers; ++worker) {
             tasks.push_back(std::async(std::launch::async, compute_frames,
-                                      worker * n_frames / workers,
-                                      (worker + 1) * n_frames / workers));
+                                      worker * active_frames / workers,
+                                      (worker + 1) * active_frames / workers));
         }
-        compute_frames(0, n_frames / workers);
+        compute_frames(0, active_frames / workers);
         for (auto& task : tasks) task.get();
     }
 

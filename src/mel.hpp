@@ -13,8 +13,10 @@ class WhisperMel {
 public:
     explicit WhisperMel(const ModelLoader& m);
     void compute(const std::vector<float>& samples, std::vector<float>& out,
-                 int& n_mels, int& n_frames) const;
+                 int& n_mels, int& n_frames, bool skip_zero_frames = false);
+    void release_samples() { reflected_.clear(); }
 private:
+    std::vector<float> reflected_;
     int n_fft_, hop_, n_mels_, n_bins_, n_samples_, nb_max_frames_;
     std::vector<float> window_;      // periodic Hann, length n_fft
     std::vector<float> fb_;          // [n_mels * n_bins], row-major (mel*n_bins + bin)
