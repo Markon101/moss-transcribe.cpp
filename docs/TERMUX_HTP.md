@@ -2,11 +2,12 @@
 
 This build links the same ggml/FastRPC runtime used by the
 [Qwen3-TTS NPU-Max fork](https://github.com/Markon101/qwen3-tts.cpp/tree/npu-max-icl-fix).
-The default Termux profile runs Whisper and the tied vocabulary table on
-CPU. The audio adaptor and eligible decoder operations run on HTP0.
-Use `--encoder htp` to exercise the experimental Whisper scheduler.
-Add `--flash-attn` to use fused HTP decoder attention and F16 KV.
-That mode was faster in initial decoder tests. The default uses F32 KV.
+The WAV runner, `tools/termux/run.py`, defaults to CPU Whisper and F32
+decoder KV. It runs the audio adaptor and eligible decoder operations on
+HTP0 and keeps the tied vocabulary projection on CPU. Select `--encoder htp`
+for scheduled Whisper on HTP. Add `--flash-attn` for fused HTP decoder
+attention with F16 KV. The live microphone launcher enables HTP scheduling
+and flash attention for Whisper and the decoder. [Live microphone guide](LIVE_MICROPHONE.md)
 
 ## Build
 
@@ -33,9 +34,16 @@ For a clean upstream build, clone recursively and omit `MT_GGML_RUNTIME_DIR`.
 
 ## Checkpoint and audio
 
-The validated model is the [port-specific Q8_0 GGUF release](https://huggingface.co/mudler/moss-transcribe.cpp-gguf/tree/54e4bbd17da3f84adf1c1bcf7791b9b9266f741e).
-Put `moss-transcribe-q8_0.gguf` in `models/`, or pass `--model /path/file.gguf`.
-Verify its SHA-256 before diagnosing hardware issues.
+The pinned release contains both port-specific GGUFs. Put the checkpoint
+for your entry point in `models/` or pass its path with `--model`.
+
+| Entry point | Default checkpoint |
+| --- | --- |
+| `./transcribe-live.sh` | `moss-transcribe-q4_0.gguf` |
+| `tools/termux/run.py` and `tools/termux/transcribe_links.py` | `moss-transcribe-q8_0.gguf` |
+
+Verify the Q8_0 checkpoint against this SHA-256 before diagnosing hardware
+issues. [Pinned GGUF release](https://huggingface.co/mudler/moss-transcribe.cpp-gguf/tree/54e4bbd17da3f84adf1c1bcf7791b9b9266f741e)
 
 ```text
 ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c
@@ -44,7 +52,8 @@ ed6c35d0d527c5d03171c3eb448e2150a42c76a51e3e73aa821e351c3da8307c
 The loader expects `moss_transcribe_diarize`, `mtd.*` metadata,
 `tokenizer.tokens`, and the port's encoder and decoder tensor names.
 A GGUF with architecture `moss` and metadata `stt.moss.*` uses a
-different schema. HTP coverage was validated with the Q8_0 release.
+different schema. See the original Q8_0 controls and the later live
+Q4_0 comparisons. [HTP validation](HTP_VALIDATION.md) · [Live benchmarks](LIVE_OPTIMIZATION_PASS_2.md)
 
 Use FFmpeg to convert other formats to PCM WAV.
 
@@ -52,11 +61,9 @@ Use FFmpeg to convert other formats to PCM WAV.
 ffmpeg -i input.m4a -ac 1 -ar 16000 -c:a pcm_s16le input.wav
 ```
 
-The same pinned release provides a 535,272,448-byte Q4_0 checkpoint.
-Pass `--model /path/to/moss-transcribe-q4_0.gguf` to select it for a
-separate run. The launcher default selects Q8_0. Q4_0 supports the
-optimized HTP projection tiles and decoder packing on the pinned
-runtime. The Q4_0 file has SHA-256
+The pinned Q4_0 checkpoint is 535,272,448 bytes and supports the
+optimized HTP projection tiles and decoder packing on this runtime.
+The Q4_0 file has SHA-256
 `571dc83e4dd4567bcf2070151d209454be4f6396d98b590ab92dfb49cddde178`.
 [Q4_0 release](https://huggingface.co/mudler/moss-transcribe.cpp-gguf/tree/54e4bbd17da3f84adf1c1bcf7791b9b9266f741e)
 
@@ -96,6 +103,14 @@ CPU-owned token table one row at a time through ggml's backend API,
 avoiding a separate gather graph. Both switches default off and apply
 with either decoder attention mode. Run records include the requested
 switch settings.
+
+## Live microphone
+
+After the Termux build, grant microphone access and check capture with
+`./transcribe-live.sh --mic-check`. Run `./transcribe-live.sh` to transcribe,
+or add `--ephemeral --allow-background` for display-only output across
+Android foreground changes. Use `--profile-stages` in a persistent session
+to collect stage timings in `engine.log`. [Live setup, capture options and privacy](LIVE_MICROPHONE.md) · [Live benchmarks](LIVE_OPTIMIZATION_PASS_2.md)
 
 ## Combine the optional acceleration paths
 

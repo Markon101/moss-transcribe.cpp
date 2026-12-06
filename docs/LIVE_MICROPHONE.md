@@ -19,12 +19,22 @@ cmake --build build --target moss-transcribe-cli moss-live-aaudio --parallel 1
 ~~~
 
 Grant Android microphone access to Termux and enable the system microphone
-privacy switch. The default Q4_0 MOSS checkpoint can be under this checkout's
-`models/` directory or the containing workspace's `models/` directory.
-The launcher finds the compiled helper, MOSS executable and runtime by their
-usual checkout locations. It writes a dated `live-…` directory under
-`/sdcard/STT`. `--mic-check` records only aggregate sample statistics and
-skips the model. The native and PulseAudio paths do not save raw audio.
+privacy switch. Live defaults to `moss-transcribe-q4_0.gguf` and searches
+this checkout's `models/` directory before the parent workspace's
+`models/`. To select Q8_0, use
+`./transcribe-live.sh --model /path/to/moss-transcribe-q8_0.gguf`.
+
+The launcher uses the compiled helper and MOSS executable in `build/`
+and the runtime in `.cache/npu-runtime/` by default. Use `--build` and
+`--runtime` for other locations. Persistent sessions create a dated
+`live-…` directory under `/sdcard/STT`. Use `--output-dir` to place it
+elsewhere. `--mic-check` prints aggregate sample statistics and skips model
+load. The native and PulseAudio paths do not save raw audio.
+
+Use `--allow-background` if you plan to switch apps or lock the screen.
+AAudio capture during both transitions was exercised on this device.
+Android can restrict or mute background microphone access. Watch the
+dashboard for digital silence if audio stops reaching MOSS.
 
 A separate thread reads the microphone while the resident worker transcribes.
 The default window is 12 seconds, with 1.4 seconds of context overlap and a
@@ -60,11 +70,13 @@ a local speaker label from implying a stable identity across the session.
 | `telemetry.jsonl`, `telemetry.csv`, `session-summary.txt` | Hexagon Observatory readings, capture duration, queue depth, window compute time and result latency |
 | `live-status.json`, `capture.log`, `engine.log` | Capture and HTP diagnostics, totals, drops, and shutdown state |
 
-The interactive dashboard runs on stderr. `--telemetry log` saves the readings
-without repainting. A result's latency is measured from the window entering
-the queue to the worker returning it. It excludes speech collection and the
-VAD endpoint wait. Recording time is counted from PCM frames. Observatory
-inference totals include any overlap sent through the decoder.
+The interactive dashboard runs on stderr. `--telemetry log` saves readings
+without repainting. `--telemetry off` disables hardware sampling and telemetry reports.
+The result latency starts at queue entry and ends at the worker response.
+The speech-to-delivery metric starts at the last VAD-positive PCM frame at
+the launcher and includes the endpoint wait and stdout delivery. Recording
+time follows PCM frame count, and inference totals include any overlap sent
+through the decoder.
 Press Ctrl+C once to release the microphone and finish buffered speech. Press
 it twice to abort the worker. Interruption gaps are logged. `--duration`
 sets an optional cap in captured seconds. After an AAudio stream error or a

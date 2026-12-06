@@ -14,7 +14,7 @@ and the [performance experiments](docs/PERFORMANCE.md).
 [![License](https://img.shields.io/badge/License-MIT-green)](LICENSE)
 [![LocalAI](https://img.shields.io/badge/LocalAI-Run_Locally-orange)](https://github.com/mudler/LocalAI)
 
-moss-transcribe.cpp is a from-scratch C++17 inference port of [OpenMOSS MOSS-Transcribe-Diarize](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize), built on [ggml](https://github.com/ggml-org/ggml). It does joint long-form transcription, speaker diarization, and timestamping in a single pass, on CPU (and on GPU through ggml's backends), with no Python, PyTorch, or CUDA toolkit at inference time. Everything lives in one self-contained GGUF, and the output is bit-for-bit identical to the reference model: every component is validated at cosine 1.0 against the genuine PyTorch model, and the end-to-end transcript matches it exactly. On CPU it is about 1.8x faster than the reference PyTorch runtime on the same audio and threads.
+moss-transcribe.cpp is a from-scratch C++17 inference port of [OpenMOSS MOSS-Transcribe-Diarize](https://github.com/OpenMOSS/MOSS-Transcribe-Diarize), built on [ggml](https://github.com/ggml-org/ggml). It does joint long-form transcription, speaker diarization, and timestamping in a single pass on CPU or through ggml accelerator backends. The C++ inference core uses a self-contained GGUF and runs without Python, PyTorch, or the CUDA toolkit. The F32 CPU validation matched the reference transcript byte for byte and ran about 1.8x faster than PyTorch on the same audio and threads. [Benchmark methodology](benchmarks/BENCHMARK.md)
 
 ![moss-transcribe.cpp vs PyTorch on CPU: identical transcript, moss-transcribe.cpp finishes first](benchmarks/media/moss_transcribe_race.gif)
 
@@ -71,9 +71,11 @@ Full methodology and the reproducible harness are in [`benchmarks/BENCHMARK.md`]
 
 ## Snapdragon NPU on Termux
 
-The optional v79 build runs MOSS with a CPU Whisper encoder and a
-Hexagon-assisted Qwen decoder. See the [build and run guide](docs/TERMUX_HTP.md),
-[backend design](docs/HTP_BACKEND.md), and [validation record](docs/HTP_VALIDATION.md).
+The optional v79 build runs eligible MOSS operations on Hexagon through
+ggml/FastRPC. The WAV runner defaults to CPU Whisper. The live launcher
+uses HTP scheduling for Whisper and the decoder, with the vocabulary
+projection on CPU. [Build and run guide](docs/TERMUX_HTP.md) ·
+[Backend design](docs/HTP_BACKEND.md) · [Validation record](docs/HTP_VALIDATION.md)
 
 ### Transcribe links on Termux
 
@@ -107,20 +109,42 @@ Timestamps are relative to the full recording. Labels such as
 `C002-S01` identify speakers within a chunk.
 
 `MTD_MEL_THREADS=4` runs the independent CPU mel frames in parallel.
-The default uses one mel worker. This setting applies to the mel stage
-before encoding and is independent of the HTP worker count. On the v79
+The standard link profile uses one mel worker by default. Mel workers
+operate before encoding and are independent of the HTP worker count. On the v79
 phone, the median for two 30-second test windows was 218 ms with one
 worker and 79 ms with four. The mel arrays and a 60-second HTP transcript
 matched the serial controls byte for byte. These timings cover mel
 computation alone.
 
-## Live microphone on Termux
+### Live microphone on Termux
 
-Run `./transcribe-live.sh` after the Termux HTP build. It opens the local
-microphone, keeps the HTP worker resident and writes live TXT, Markdown,
-JSONL and hardware telemetry under `/sdcard/STT`. The U.S. Galaxy S25 Ultra
-(SM-S938U, Android 17) was validated with real speech and a screen-off
-transition. [Setup, capture backends and benchmarks](docs/LIVE_MICROPHONE.md)
+After the Termux HTP build, grant microphone access and run from this
+checkout.
+
+```sh
+cmake --build build --target moss-transcribe-cli moss-live-aaudio --parallel 1
+./transcribe-live.sh --mic-check
+./transcribe-live.sh
+./transcribe-live.sh --ephemeral --allow-background
+```
+
+Live transcription defaults to **Q4_0** (`moss-transcribe-q4_0.gguf`). Choose
+Q8_0 with `--model /path/to/moss-transcribe-q8_0.gguf`. The launcher prefers
+native AAudio, uses voice activity to decide when to transcribe, and keeps
+the HTP worker loaded. Use `--device-id` to select an AAudio microphone.
+
+By default, each session displays text and writes TXT, Markdown, JSONL,
+and telemetry under `/sdcard/STT`. Use `--output-dir` to choose a different
+location. `--ephemeral` displays text without saving audio or transcripts.
+Pass `--telemetry log --telemetry-dir /your/path` to save content-free
+metrics from an ephemeral session. Terminal scrollback and redirected
+stdout can retain displayed text.
+
+`--allow-background` keeps the launcher running when Termux loses focus.
+Screen-off capture was exercised on the U.S. Galaxy S25 Ultra (SM-S938U,
+Android 17). Capture remains subject to Android's microphone policy.
+[Live options and troubleshooting](docs/LIVE_MICROPHONE.md) ·
+[Latency, endurance and quality results](docs/LIVE_OPTIMIZATION_PASS_2.md)
 
 ## Build
 
