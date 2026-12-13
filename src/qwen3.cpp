@@ -198,7 +198,10 @@ Qwen3LayerOut qwen3_layer_forward(struct ggml_context* ctx, struct ggml_tensor* 
         }
     }
 
-    o = ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);
+    // Flash and paired concat already store adjacent heads in output order.
+    o = hp.use_flash_attn && ggml_is_contiguous(o)
+        ? ggml_reshape_2d(ctx, o, n_h * hd, n_tokens * n_batch)
+        : ggml_cont_2d(ctx, o, n_h * hd, n_tokens * n_batch);
     if (n_batch > 1) o = ggml_reshape_3d(ctx, o, n_h * hd, n_tokens, n_batch);
 
     o = ggml_mul_mat(ctx, w.attn_o, o);

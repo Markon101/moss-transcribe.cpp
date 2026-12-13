@@ -378,3 +378,67 @@ fixture, then reached its 50 s timeout without emitting a transcript.
   architecture and matched runtime before testing. Recheck projection
   shape limits, the DSP mapping budget and worker counts on the S24
   Ultra or S26 Ultra. Those devices need their own validation record.
+
+## Reuse contiguous HTP Flash Attention output (2026-12-13)
+
+Whisper and Qwen now reshape the contiguous Flash Attention result in
+place of a copy. The paired decoder can also reshape its contiguous
+concatenation. A noncontiguous result still takes the copy path. No
+weight, KV precision, context length, worker count or backend changed.
+
+On the S25 Ultra with ggml 717597a2 and the Q8_0 checkpoint, placement
+on short.wav showed 877 → 853 HTP operations per Whisper window,
+674 → 646 at prefill and 590 → 562 per serial step. Decoder graphs
+retained 112 HTP matrix products, 28 HTP flash operations and zero CPU
+operations. The vocabulary head runs separately on CPU.
+
+One separate diagnostic per binary on short.wav recorded 74 dispatches
+each. CONT fell from 2,098 to 86 operations and from 30.70 to 12.86 ms
+summed across those operations. Total profiled DSP operation time was
+2.611 versus 2.587 s at an estimated 1,952 versus 1,951 MHz. Matrix
+multiplication and attention still accounted for about 2.2 s together.
+
+Three alternating cold pairs on long.wav (44 s, 293 output tokens)
+had placement and DSP profiling off. Child wall times in seconds were
+10.56 / 11.07, 12.08 / 12.08 and 12.08 / 12.08 (original / updated).
+Both medians were 12.08 s, RTF 0.274. The launcher still sampled exit
+at 500 ms intervals in these trials. The updated launcher waits for
+exit between watchdog checks. All 139 watchdog observations showed
+foreground and CPUs 0–7. Minimum available RAM was 2,583 MiB and free
+swap 1,395 MiB. Peak sampled child RSS was 279 MiB. Mean policy6
+frequency fell from 3,618 to 1,594 MHz across runs. Battery temperature
+rose from 38.7 to 39.6 °C while discharging. Telemetry went to logs
+with no terminal dashboard. These trials show less DSP work with no
+established end-to-end speedup.
+
+Before and after JSON matched byte for byte on Q8 short, long and the
+short/long pair, and Q4 short. The pair shared 70 steps before the
+long clip continued alone. In both builds paired versus serial Q8
+changed six timestamp endpoints on the long clip by 10–30 ms. The Q8
+CPU control on short.wav ended two segments 40 and 70 ms earlier than
+both HTP builds. Text and speaker labels matched across those controls.
+These checks cover parsed outputs on bundled WAVs only.
+
+Run from the checkout root with the same launcher for both binaries.
+Save the executable from the parent revision in a separate build folder
+and pass that directory with `--build` for the control.
+
+```sh
+export MTD_TIMING=1 MTD_HTP_TILE=768 MTD_HTP_CONV_TILE=512 MTD_HTP_FAST_GELU=1
+export MTD_HTP_PACKED_PROJECTIONS=1 MTD_HTP_FUSED_SWIGLU=1 MTD_MEL_THREADS=4
+export MTD_HTP_HOST_ARGMAX=1 MTD_HTP_HOST_GATHER=1
+unset MTD_AUDIO_CACHE_DIR
+python tools/termux/run.py tests/fixtures/long.wav --model ../models/moss-transcribe-q8_0.gguf \
+  --encoder htp --encoder-flash-attn --flash-attn --format json --max-new 384 \
+  --no-placement --telemetry log
+```
+
+Use short.wav for the placement check (omit `--no-placement`), the
+separate DSP diagnostic (keep `--no-placement` and add `--htp-profile`)
+and the paired check (add `--pair-with tests/fixtures/long.wav`).
+
+With the updated launcher and tracing off, a short.wav check in
+original / updated / updated / original order took 4.204 / 4.152 /
+4.103 / 4.035 s. All 35 samples showed foreground with CPUs 0–7.
+Available RAM stayed above 3,020 MiB and free swap near 880 MiB.
+The variation exceeds the difference between the two means.

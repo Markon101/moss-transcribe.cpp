@@ -188,7 +188,9 @@ void WhisperEncoder::encode(const std::vector<float>& mel, int n_mels, int n_fra
             auto* KQV = ggml_mul_mat(ctx, V, attn);
             merged = ggml_permute(ctx, KQV, 0, 2, 1, 3);
         }
-        x = ggml_cont_2d(ctx, merged, d, T);                 // [d, T]
+        x = htp && flash && ggml_is_contiguous(merged)
+            ? ggml_reshape_2d(ctx, merged, d, T)
+            : ggml_cont_2d(ctx, merged, d, T);
 
         x   = project(L.o_w, L.o_b, x);
         cur = ggml_add(ctx, res, x);
