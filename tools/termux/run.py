@@ -6,9 +6,9 @@ import hashlib
 import json
 import math
 import os
-import re
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import sys
 import time
@@ -16,6 +16,9 @@ import wave
 from contextlib import nullcontext
 
 from telemetry import DeviceMonitor, describe
+from observatory import (ARTIFACTS, EVENT_PREFIX, Display, SessionLog, display_enabled, event,
+                         new_folder, options, sampled_event)
+from observatory_profiles import fastrpc_profile, hexagon_profile
 
 ROOT = Path(__file__).resolve().parents[2]
 MIB = 1024**2
@@ -67,8 +70,8 @@ def runtime_environment(runtime):
     return env
 
 
-def run(command, env, record, minimum, floor, timeout, duration=0,
-        allow_background=False, live=False, htp_profile=False):
+def run(command, env, record, minimum, floor, timeout, duration,
+        allow_background, args):
     signals = signal.SIGINT, signal.SIGTERM
     received_signal = None
 
@@ -77,15 +80,58 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
         received_signal = signum
 
     previous = {signum: signal.signal(signum, remember) for signum in signals}
-    start = time.monotonic()
     stop_reason = None
-    monitor = DeviceMonitor()
+    monitor = DeviceMonitor() if args.telemetry != 'off' else None
+    display = Display(display_enabled(args))
+    observing = args.telemetry != 'off' or args.htp_profile or args.htp_mappings or args.fastrpc_profile
+    folder = new_folder(args.telemetry_dir) if args.telemetry_dir else record
+    session = SessionLog(folder, 'batch') if observing else None
     next_sample = 0
+    previous_sample = None
     proc = None
-    profile_path = record / 'htp-profile.log'
-    if htp_profile:
-        env['GGML_HEXAGON_PROFILE'] = '1'
-    profile_output = profile_path.open('w') if htp_profile else nullcontext()
+    if args.htp_profile:
+        env['GGML_HEXAGON_PROFILE'] = str(args.htp_profile)
+    if args.htp_mappings and env.get('GGML_HEXAGON_VERBOSE', '0') in ('', '0'):
+        env['GGML_HEXAGON_VERBOSE'] = '1'
+    if args.fastrpc_profile:
+        env.update(FASTRPC_PERF_KERNEL='1', FASTRPC_PERF_ADSP='1',
+                   FASTRPC_PERF_FREQ=str(args.fastrpc_freq))
+    htp_profile = env.get('GGML_HEXAGON_PROFILE', '0') not in ('', '0')
+    rpc_profile = any(env.get(key, '0') not in ('', '0')
+                      for key in ('FASTRPC_PERF_KERNEL', 'FASTRPC_PERF_ADSP'))
+    if session is None and (htp_profile or rpc_profile):
+        session = SessionLog(folder, 'batch')
+    capture_htp = htp_profile or args.htp_mappings
+    profile_path = record / ('htp-profile.log' if capture_htp else 'engine.log')
+    profile_output = nullcontext()
+    if capture_htp or rpc_profile:
+        try:
+            profile_output = profile_path.open('w')
+        except OSError as error:
+            print(f'Observatory diagnostic log unavailable: {error}', file=sys.stderr)
+
+    def observe(row):
+        session.write(row)
+        display.update(row)
+        if args.telemetry_feed and row['event'] in ('inventory', 'sample'):
+            print(EVENT_PREFIX + json.dumps(row, ensure_ascii=False), file=sys.stderr, flush=True)
+
+    def capture_hardware(pid, host, elapsed, phase):
+        nonlocal previous_sample
+        sample_started = time.perf_counter()
+        hardware = monitor.sample(pid, host)
+        previous_sample = sampled_event(
+            hardware, elapsed, args.telemetry_interval, previous_sample,
+            (time.perf_counter() - sample_started) * 1000, phase=phase,
+            foreground=host.get('foreground'), allowed_cpus=host.get('Cpus_allowed_list'),
+        )
+        observe(previous_sample)
+        return hardware
+
+    if monitor:
+        observe(event('inventory', **monitor.inventory()))
+        observe(event('kernel_start', cooling=monitor.kernel_history()))
+    start = time.monotonic()
     try:
         with (record / 'memory.jsonl').open('w', buffering=1) as log, profile_output as profile:
             proc = subprocess.Popen(command, env=env, stderr=profile, start_new_session=True)
@@ -103,12 +149,9 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                         pass
                     else:
                         break
-                if elapsed >= next_sample:
-                    hardware = monitor.sample(proc.pid, sample)
-                    sample.update(hardware)
-                    next_sample = elapsed + 2
-                    if live:
-                        print('Device sample: ' + describe(hardware['metrics'], [str(hardware['battery'].get('status', 'charging state unavailable'))]), file=sys.stderr)
+                if monitor and elapsed >= next_sample:
+                    sample.update(capture_hardware(proc.pid, sample, elapsed, 'inference'))
+                    next_sample = elapsed + args.telemetry_interval
                 log.write(json.dumps(sample) + '\n')
                 if received_signal:
                     stop_reason = signal.Signals(received_signal).name
@@ -121,7 +164,11 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                 if stop_reason:
                     print(f'Stopping MOSS: {stop_reason}', file=sys.stderr)
                     break
-                time.sleep(min(0.5, timeout - elapsed))
+                # Wake on exit without rounding each batch up to a watchdog tick.
+                try:
+                    proc.wait(timeout=min(0.5, timeout - elapsed))
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
         if proc is not None:
             if proc.poll() is None:
@@ -143,30 +190,40 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                       'stop_reason': stop_reason, 'wall_s': time.monotonic() - start,
                       'admission_mib': minimum,
                       'ram_guard': floor is not None}
-            if htp_profile:
-                batches, total_us, clock_cycles, clock_us = 0, 0, 0, 0
-                with profile_path.open() as profile:
-                    for line in profile:
-                        match = re.search(r'profile-batch .*htp-ops-usec (\d+)', line)
-                        if match:
-                            batches += 1
-                            total_us += int(match[1])
-                        op = re.search(r'profile-op .*usec (\d+) cycles (\d+)', line)
-                        if op and int(op[1]) > 0 and int(op[2]) > 0:
-                            clock_us += int(op[1])
-                            clock_cycles += int(op[2])
-                if batches:
-                    status['htp_profile'] = {'batches': batches, 'dsp_op_us': total_us}
-                    print(f'NPU profile: {batches} batches | {total_us/batches/1000:.2f} ms mean DSP '
-                          f'op time/batch | {total_us/1e6:.2f}s summed DSP op time', file=sys.stderr)
-                if clock_us:
-                    average = clock_cycles / clock_us
-                    status.setdefault('htp_profile', {}).update(active_clock_mhz=average, clock_sample_us=clock_us)
-                    print(f'NPU profiled active clock: {average:.0f} MHz', file=sys.stderr)
-                print(f'HTP profile log: {profile_path}', file=sys.stderr)
-            averages = monitor.summary()
-            status.update(device_samples={k: v[1] for k,v in monitor.totals.items()}, device_means=averages, device_peaks=monitor.peaks,
-                          battery_states=sorted(monitor.states), allow_background=allow_background,
+            evidence = {}
+            if monitor:
+                if previous_sample is None or status['wall_s'] - previous_sample['elapsed_s'] >= 0.25:
+                    capture_hardware(None, memory(), status['wall_s'], 'end')
+                observe(event('kernel_end', cooling=monitor.kernel_history()))
+            if capture_htp:
+                try:
+                    profile = hexagon_profile(record, profile_path, env.get('GGML_HEXAGON_PROFILE'))
+                    evidence['ggml_htp'] = status['htp_profile'] = profile
+                    if profile['batches']:
+                        print(f"NPU profile: {profile['batches']} dispatches | "
+                              f"{profile['dsp_op_us']/1e6:.2f}s summed DSP op time | "
+                              f"{profile['execution_cycles']:,} summed cycles", file=sys.stderr)
+                    if 'active_clock_mhz' in profile:
+                        print(f"NPU profiled active clock: ~{profile['active_clock_mhz']:.0f} MHz",
+                              file=sys.stderr)
+                    print(f'HTP profile log: {profile_path}', file=sys.stderr)
+                except OSError as error:
+                    print(f'HTP profile processing unavailable: {error}', file=sys.stderr)
+            if rpc_profile:
+                try:
+                    evidence['fastrpc'] = rpc = fastrpc_profile(record, proc.pid, profile_path, env)
+                    print(f"Observatory FastRPC: {rpc['records']} structured records · {rpc['logcat']}",
+                          file=sys.stderr)
+                except OSError as error:
+                    print(f'FastRPC profile processing unavailable: {error}', file=sys.stderr)
+            if evidence:
+                status['profile_evidence'] = evidence
+            if code and (capture_htp or rpc_profile) and profile_path.is_file():
+                print(f'Inference stderr: {profile_path}', file=sys.stderr)
+            averages = monitor.summary() if monitor else {}
+            status.update(device_samples={k: v[1] for k, v in monitor.totals.items()} if monitor else {},
+                          device_means=averages, device_peaks=monitor.peaks if monitor else {},
+                          battery_states=sorted(monitor.states) if monitor else [], allow_background=allow_background,
                           hvx_workers=env.get('GGML_HEXAGON_NHVX'), opbatch=env.get('GGML_HEXAGON_OPBATCH'),
                           htp_vmem_mib=env.get('GGML_HEXAGON_VMEM'),
                           cpu_threads=env.get('MTD_THREADS'), mel_threads=env.get('MTD_MEL_THREADS'),
@@ -176,9 +233,25 @@ def run(command, env, record, minimum, floor, timeout, duration=0,
                 wall = status['wall_s']
                 status.update(audio_s=duration, rtf=wall/duration, speed_x=duration/wall)
                 print(f"Speed: {wall:.2f}s for {duration:.2f}s audio | RTF {wall/duration:.3f} | {duration/wall:.2f}x", file=sys.stderr)
-            print('Device averages: ' + describe(averages, monitor.states), file=sys.stderr)
+            if monitor:
+                print('Device averages: ' + describe(averages, monitor.states), file=sys.stderr)
             (record / 'status.json').write_text(json.dumps(status, indent=2) + '\n')
-        monitor.close()
+            if session:
+                observe(event('batch_end', status=status))
+                throughput, energy = session.headline()
+                print(f'Observatory batch: {throughput} · {session.thermal_brief()} · {energy}',
+                      file=sys.stderr)
+                if args.telemetry_dir:
+                    for name in ARTIFACTS:
+                        if (record / name).is_file():
+                            try:
+                                shutil.copyfile(record / name, folder / name)
+                            except OSError as error:
+                                print(f'Observatory profile export unavailable: {error}', file=sys.stderr)
+        if monitor:
+            monitor.close()
+        if session:
+            session.finish()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
     if received_signal:
@@ -209,8 +282,8 @@ def main():
     parser.add_argument('--timeout', type=float, default=180)
     parser.add_argument('--no-placement', action='store_true', help='Disable graph logging for timing comparisons')
     parser.add_argument('--allow-background', action='store_true', help='Continue across Android scheduling groups')
-    parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
-    parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
+    options(parser, worker=True)
+    parser.add_argument('--telemetry-check', action='store_true', help='Inspect sensors without loading a model')
     parser.add_argument('--min-available-mib', type=int, help='Override the estimated launch headroom')
     parser.add_argument('--ram-guard', action=argparse.BooleanOptionalAction, default=True,
                         help='Check available RAM at launch and during inference')
@@ -224,6 +297,12 @@ def main():
         parser.error('--pair-with requires two WAVs, --flash-attn and --format json')
     if not 1 <= args.max_new <= 8192 or not math.isfinite(args.timeout) or args.timeout <= 0:
         parser.error('Use --max-new 1..8192 and a positive finite --timeout')
+
+    if args.telemetry_check:
+        monitor = DeviceMonitor(battery_ipc=False)
+        print(json.dumps(monitor.inventory() | {'sample': monitor.sample(os.getpid(), memory()),
+                                                'kernel_history': monitor.kernel_history()}, indent=2))
+        return 0
 
     env = runtime_environment(args.runtime.resolve())
     env.update(MTD_DEVICE='cpu' if args.device == 'cpu' else 'HTP0',
@@ -281,7 +360,7 @@ def main():
         env['MTD_PLACEMENT_TRACE'] = str(record / 'placement.jsonl')
     print(f'Run records: {record}', file=sys.stderr)
     return run(command, env, record, minimum, floor, args.timeout,
-               0 if args.probe else duration, args.allow_background, args.live_stats, args.htp_profile)
+               0 if args.probe else duration, args.allow_background, args)
 
 
 if __name__ == '__main__':

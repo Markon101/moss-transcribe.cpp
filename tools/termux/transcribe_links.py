@@ -16,6 +16,8 @@ from urllib.parse import urlsplit
 import wave
 
 from telemetry import describe
+from termux_audio import ffmpeg_environment
+from observatory import BatchObservatory, options, worker_options
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_RATE = 16000
@@ -84,21 +86,15 @@ def download_audio(url, folder):
     return source
 
 
-def convert_audio(source, folder):
+def convert_audio(source, folder, input_options=()):
     wav = folder / 'audio.wav'
     temporary = wav.with_suffix('.partial.wav')
-    env = os.environ.copy()
-    prefix = env.get('PREFIX')
-    if env.get('TERMUX_VERSION') and prefix:
-        libc = Path(prefix) / 'lib' / 'libc++_shared.so'
-        if libc.is_file():
-            preload = env.get('LD_PRELOAD')
-            env['LD_PRELOAD'] = f'{libc}:{preload}' if preload else str(libc)
     command = ['ffmpeg', '-nostdin', '-hide_banner', '-loglevel', 'error', '-y',
-               '-i', str(source), '-map', '0:a:0', '-vn', '-ac', '1', '-ar', str(SAMPLE_RATE),
-               '-c:a', 'pcm_s16le', str(temporary)]
+               *input_options, '-i', str(source), '-map', '0:a:0', '-vn',
+               '-ac', '1', '-ar', str(SAMPLE_RATE), '-c:a', 'pcm_s16le', str(temporary)]
     with (folder / 'ffmpeg.log').open('w') as log:
-        subprocess.run(command, stdin=subprocess.DEVNULL, stderr=log, env=env, check=True)
+        subprocess.run(command, stdin=subprocess.DEVNULL, stderr=log,
+                       env=ffmpeg_environment(), check=True)
     temporary.replace(wav)
     return wav
 
@@ -122,7 +118,7 @@ def chunks(wav, seconds):
             yield name, start / SAMPLE_RATE
 
 
-def transcribe_chunks(wavs, command, env, completed):
+def transcribe_chunks(wavs, command, env, completed, observatory=None):
     results = []
     for wav in wavs:
         result = wav.with_suffix('.json')
@@ -145,19 +141,26 @@ def transcribe_chunks(wavs, command, env, completed):
     run_command = [*command, str(first)]
     if len(pending) == 2:
         run_command.extend(['--pair-with', str(wavs[pending[1]])])
+    record = None
+    if observatory:
+        observatory.begin([wavs[index] for index in pending])
     with temporary.open('w') as output, log_path.open('a') as log:
         with subprocess.Popen(run_command, stdin=subprocess.DEVNULL,
                               stdout=output, stderr=subprocess.PIPE, text=True, env=env) as process:
             try:
-                record = None
                 detail = ''
                 for line in process.stderr:
+                    if observatory and observatory.line(line):
+                        continue
                     log.write(line)
                     log.flush()
                     if line.startswith('Run records: '):
                         record = Path(line.removeprefix('Run records: ').strip())
                     elif line.startswith(('Speed:', 'Device averages:', 'Device sample:',
-                                          'NPU profile:', 'NPU profiled active clock:')):
+                                          'NPU profile:', 'NPU profiled active clock:',
+                                          'Observatory batch:', 'Observatory FastRPC:')):
+                        if observatory:
+                            observatory.display.clear()
                         print(line.rstrip(), file=sys.stderr, flush=True)
                     elif line.strip():
                         detail = line.strip()
@@ -167,6 +170,9 @@ def transcribe_chunks(wavs, command, env, completed):
                     process.send_signal(signal.SIGINT)
                     process.wait()
                 raise
+            finally:
+                if observatory:
+                    observatory.end(record)
     if code:
         raise ValueError(f'HTP exited with status {code}. {detail} Log: {log_path}')
     payload = json.loads(temporary.read_text())
@@ -205,11 +211,16 @@ def replace_text(path, text):
     temporary.replace(path)
 
 
+def plain_transcript(segments):
+    return ''.join(f'{segment["text"]}\n' for segment in segments)
+
+
 def write_transcripts(folder, segments):
     replace_text(folder / 'transcript.json', json.dumps(segments, ensure_ascii=False, indent=2) + '\n')
     text = [f'{timestamp(s["start"])} --> {timestamp(s["end"])} [{s["speaker"]}] {s["text"]}'
             for s in segments]
     replace_text(folder / 'transcript.txt', '\n'.join(text) + '\n')
+    replace_text(folder / 'transcript.plain.txt', plain_transcript(segments))
 
 
 def export_transcripts(folder, destination):
@@ -224,10 +235,16 @@ def export_transcripts(folder, destination):
         ]))
 
     stem = re.sub(r'[<>:"/\\|?*\x00-\x1f\x7f]', '_', title)
-    stem = ' '.join(stem.split()).strip(' .')
+    return export_named_transcripts(folder, destination, ' '.join(stem.split()).strip(' .'))
+
+
+def export_named_transcripts(folder, destination, stem):
     stem = stem.encode('utf-8', errors='replace')[:220].decode('utf-8', errors='ignore').rstrip(' .')
     stem = stem or 'Transcript'
     payloads = {suffix: (folder / f'transcript.{suffix}').read_bytes() for suffix in ('txt', 'json')}
+    plain = folder / 'transcript.plain.txt'
+    payloads['plain.txt'] = (plain.read_bytes() if plain.is_file()
+                             else plain_transcript(json.loads(payloads['json'])).encode('utf-8'))
     destination.mkdir(parents=True, exist_ok=True)
 
     # Serialize name selection for concurrent batches from this checkout.
@@ -341,37 +358,28 @@ def link_profile(folder, args):
     if profile['model'] != model or any(value is not None and profile[key] != value
                                           for key, value in requested.items()):
         raise ValueError('Resume with the original model, chunk length, token cap, attention settings and batch size')
+    if profile['batch_size'] == 2 and profile['no_flash_attn']:
+        raise ValueError('Two-chunk batching requires HTP decoder flash attention')
     replace_text(profile_path, json.dumps(profile, indent=2) + '\n')
     return profile
 
 
-def process_link(folder, command, args, completed):
-    profile = link_profile(folder, args)
+def transcribe_audio(folder, wav, command, profile, optimized, completed, observatory=None):
     command = [*command, '--max-new', str(profile['max_new']), '--encoder', profile['encoder']]
     if profile['encoder_flash']:
         command.append('--encoder-flash-attn')
     if not profile['no_flash_attn']:
         command.append('--flash-attn')
-    if profile['batch_size'] == 2 and profile['no_flash_attn']:
-        raise ValueError('Two-chunk batching requires HTP decoder flash attention')
     env = os.environ.copy()
-    if args.optimized:
+    if optimized:
         env.setdefault('MTD_MEL_THREADS', '4')
         env.setdefault('MTD_AUDIO_CACHE_DIR', str(ROOT / '.cache/audio-embeddings'))
     env.update({name: '1' if enabled else '0' for name, enabled in profile['decoder_switches'].items()})
     env.update(profile['encoder_tuning'])
-    wav = folder / 'audio.wav'
-    if not wav.is_file():
-        saved = [path for path in folder.glob('source.*')
-                 if path.is_file() and path.name.count('.') == 1
-                 and path.suffix not in ('.part', '.ytdl')]
-        url = (folder / 'source-url.txt').read_text().strip()
-        source = saved[0] if len(saved) == 1 else download_audio(url, folder)
-        wav = convert_audio(source, folder)
     with wave.open(str(wav), 'rb') as audio:
         frames = audio.getnframes()
     if not frames:
-        raise ValueError('The downloaded audio is empty')
+        raise ValueError('The audio is empty')
     limit = profile['chunk_seconds'] * SAMPLE_RATE
     total = (frames + limit - 1) // limit
     progress = folder / 'progress.json'
@@ -382,7 +390,7 @@ def process_link(folder, command, args, completed):
         wavs = [clip for _, (clip, _) in group]
         names = ', '.join(clip.name for clip in wavs)
         print(f'  Processing {names} on HTP', file=sys.stderr, flush=True)
-        results = transcribe_chunks(wavs, command, env, completed)
+        results = transcribe_chunks(wavs, command, env, completed, observatory)
         for (number, (clip, offset)), rows in zip(group, results):
             for segment in rows:
                 item = dict(segment)
@@ -398,6 +406,22 @@ def process_link(folder, command, args, completed):
                 write_transcripts(folder, segments)
                 state = {'completed': number, 'total': total, 'complete': number == total}
                 replace_text(progress, json.dumps(state, indent=2) + '\n')
+
+
+def process_link(folder, command, args, completed, observatory=None):
+    profile = link_profile(folder, args)
+    wav = folder / 'audio.wav'
+    if not wav.is_file():
+        saved = [path for path in folder.glob('source.*')
+                 if path.is_file() and path.name.count('.') == 1
+                 and path.suffix not in ('.part', '.ytdl')]
+        url = (folder / 'source-url.txt').read_text().strip()
+        source = saved[0] if len(saved) == 1 else download_audio(url, folder)
+        wav = convert_audio(source, folder)
+    title = folder / 'video-title.txt'
+    if observatory and title.is_file():
+        observatory.label = title.read_text(encoding='utf-8').strip()
+    transcribe_audio(folder, wav, command, profile, args.optimized, completed, observatory)
     transcript = folder / 'transcript.txt'
     if args.transcript_dir is not None:
         transcript = export_transcripts(folder, args.transcript_dir)
@@ -411,7 +435,7 @@ def main():
     parser.add_argument('--runtime', type=Path, default=ROOT / '.cache/npu-runtime')
     parser.add_argument('--build', type=Path, default=ROOT / 'build')
     parser.add_argument('--output-dir', type=Path, default=ROOT / '.cache/link-transcripts')
-    parser.add_argument('--transcript-dir', type=Path, help='Export completed text and JSON by video title')
+    parser.add_argument('--transcript-dir', type=Path, help='Export completed timed text, plain text and JSON by video title')
     parser.add_argument('--resume', type=Path, help='Resume an existing batch or link directory')
     parser.add_argument('--chunk-seconds', type=int, choices=range(1, 61), metavar='1..60')
     parser.add_argument('--batch-size', type=int, choices=(1, 2), help='Decode up to two independent chunks together')
@@ -424,8 +448,7 @@ def main():
     parser.add_argument('--allow-background', action='store_true', help='Continue across Android scheduling groups')
     parser.add_argument('--ram-guard', action=argparse.BooleanOptionalAction, default=True,
                         help='Check available RAM at launch and during inference')
-    parser.add_argument('--live-stats', action='store_true', help='Print device samples during inference')
-    parser.add_argument('--htp-profile', action='store_true', help='Log instrumented DSP batch timings')
+    options(parser)
     parser.add_argument('--min-available-mib', type=int)
     args = parser.parse_args()
     if args.resume:
@@ -476,30 +499,29 @@ def main():
         command.append('--allow-background')
     if not args.ram_guard:
         command.append('--no-ram-guard')
-    if args.live_stats:
-        command.append('--live-stats')
-    if args.htp_profile:
-        command.append('--htp-profile')
+    command.extend(worker_options(args))
     if args.min_available_mib is not None:
         command.extend(['--min-available-mib', str(args.min_available_mib)])
     completed = []
     failed = False
-    for number, folder in enumerate(folders, 1):
-        print(f'Link {number}/{len(folders)}', file=sys.stderr, flush=True)
-        try:
-            with (folder / '.lock').open('a') as lock:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except BlockingIOError as error:
-                    raise ValueError('Another transcription is using this link directory') from error
-                process_link(folder, command, args, completed)
-        except KeyboardInterrupt:
-            print(f'Paused. Resume with --resume "{batch}"', file=sys.stderr)
-            return 130
-        except (OSError, ValueError, wave.Error, subprocess.CalledProcessError) as error:
-            print(f'Link {number} paused: {error}. Resume with --resume "{folder}"',
-                  file=sys.stderr)
-            failed = True
+    with BatchObservatory(args, args.transcript_dir or batch) as observatory:
+        for number, folder in enumerate(folders, 1):
+            observatory.label = f'Link {number}'
+            print(f'Link {number}/{len(folders)}', file=sys.stderr, flush=True)
+            try:
+                with (folder / '.lock').open('a') as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError as error:
+                        raise ValueError('Another transcription is using this link directory') from error
+                    process_link(folder, command, args, completed, observatory)
+            except KeyboardInterrupt:
+                print(f'Paused. Resume with --resume "{batch}"', file=sys.stderr)
+                return 130
+            except (OSError, ValueError, wave.Error, subprocess.CalledProcessError) as error:
+                print(f'Link {number} paused: {error}. Resume with --resume "{folder}"',
+                      file=sys.stderr)
+                failed = True
     if completed:
         seconds = sum(s['audio_s'] for s in completed)
         wall = sum(s['wall_s'] for s in completed)

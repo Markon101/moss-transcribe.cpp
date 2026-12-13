@@ -166,11 +166,13 @@ projections, fused SwiGLU, host gather and selection, and four mel
 workers. Audio embeddings are cached in `.cache/audio-embeddings` on
 builds with OpenSSL.
 
-The workspace wrapper exports completed TXT and JSON files to
-`/sdcard/Moss transcriptions`, with names based on video titles. It
-adds a numeric suffix when a different transcript already uses the
-same name. The local batch directory still holds audio, chunk state
-and logs. Use `--transcript-dir` to choose a different export directory.
+The workspace wrapper exports completed transcripts to
+`/sdcard/Moss transcriptions` as timestamped `.txt`, structured `.json`,
+and `.plain.txt` with just the transcript text. Names are based on video
+titles. It adds a numeric suffix when a different transcript already
+uses the same name. The local batch directory holds audio, chunk state,
+logs and all three transcript formats. Use `--transcript-dir` to choose
+a different export directory.
 
 New links get these defaults. Saved links retain their encoder and
 decoder settings so a resumed transcript uses the same numerical
@@ -203,9 +205,10 @@ pending chunk on the single path.
 ## Performance and device summaries
 
 The Termux launchers show RTF, playback-relative speed and device
-averages on stderr. The [performance guide](PERFORMANCE.md) documents
-live telemetry, DSP profiling, background execution, memory admission
-and the experimental encoder tiles.
+averages on stderr. [Hexagon Observatory](OBSERVATORY.md) documents the
+live dashboard, per-session telemetry and optional FastRPC and DSP
+profiling. The [performance guide](PERFORMANCE.md) covers background
+execution, memory admission and experimental encoder settings.
 
 ## Diagnose a failed run
 
@@ -220,3 +223,21 @@ and the experimental encoder tiles.
   deliberate CPU execution and have no HTP placement rows.
 - Long clips grow the F32 KV and attention footprint. The currently
   validated scope is recorded in [validation](HTP_VALIDATION.md).
+
+## Scan local recordings
+
+From the checkout root, run the scanner on a directory of recordings.
+Install Termux FFmpeg for both ffmpeg and ffprobe.
+
+```sh
+python tools/termux/transcribe_local.py /sdcard/STT --ram-guard --no-allow-background
+```
+
+The scanner defaults to Q4_0 in the parent workspace's models directory,
+then checks this checkout's models directory if that file is absent.
+Use `--model` to select an explicit GGUF. It defaults to paired decoding,
+allows background execution and disables the RAM guard unless overridden.
+It skips TXT and JSON files and writes timestamped TXT, plain TXT and JSON
+beside the recordings. Rerun the same command to resume cached chunks.
+The scanner removes converted WAVs after export and keeps transcript state
+under `.cache/local-transcripts`. Original recordings remain in place.
