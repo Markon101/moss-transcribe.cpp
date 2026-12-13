@@ -179,6 +179,8 @@ def run(command, env, record, minimum, floor, timeout, duration,
                     proc.kill()
             code = proc.wait()
             status = {'command': command, 'device': env['MTD_DEVICE'],
+                      'runtime_manifest_sha256': env.get('MTD_AUDIO_CACHE_RUNTIME'),
+                      'runtime_dir': str(args.runtime.resolve()),
                       'encoder': env['MTD_HTP_ENCODER'],
                       'flash_requested': env.get('MTD_HTP_FLASH_ATTN') == '1',
                       'fused_swiglu_requested': env.get('MTD_HTP_FUSED_SWIGLU') == '1',
