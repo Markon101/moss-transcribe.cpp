@@ -16,7 +16,7 @@ foreach(be CUDA METAL VULKAN HIP)
     set(GGML_${be} ON CACHE BOOL "" FORCE)
   endif()
 endforeach()
-set(GGML_NATIVE ON CACHE BOOL "" FORCE)
+option(GGML_NATIVE "Optimize ggml for the build host" ON)
 set(GGML_LLAMAFILE ON CACHE BOOL "" FORCE)
 
 # For the shared build, ggml MUST be compiled as a static PIC library so it
