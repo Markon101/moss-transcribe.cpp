@@ -208,6 +208,9 @@ different operating conditions.
 
 ## Decoder bandwidth and thermal investigation
 
+See the [S25 Ultra continuous replay](S25_THERMALS.md) for fixed-input
+CPU and HTP temperatures, throughput drift and frequency limits.
+
 A 60-second sample from the recording produced 464 tokens. With the
 tiled encoder and fast GELU enabled, the foreground run took 15.67 s.
 Whisper took 2.42 s, decoder steps took 8.97 s, and CPU vocabulary

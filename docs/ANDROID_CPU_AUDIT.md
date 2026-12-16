@@ -258,6 +258,9 @@ Used transcribe_links.transcribe_audio with a scratch adapter replacing the laun
 
 chunks() slices disjoint frames. transcribe_chunks() reuses list-shaped JSON. transcribe_audio() reconstructs segments from scratch and replaces exports. No evidence to blame resume here. A mid-write kill, paired HTP scanner, live windowing and the original incident remain untested. Preserve raw chunks, WAV hashes, settings and join offsets on recurrence before considering a targeted fix.
 
+The [sustained replay](S25_THERMALS.md) extends this short test with
+continuous CPU and HTP runs, frequency ceilings and temperature logs.
+
 ## Remaining evidence gaps
 
 * Sustained meeting-length runs with thermal, accuracy and memory controls.
