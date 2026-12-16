@@ -1,5 +1,10 @@
 # Termux on Snapdragon Hexagon v79
 
+For [standalone CPU inference](ANDROID_CPU_AUDIT.md#reproduction-and-controls),
+skip this setup. Even `run.py --device cpu` below requires the matched
+runtime snapshot. That control uses CPU throughout. The default
+`--encoder cpu` controls Whisper placement only.
+
 This build links the same ggml/FastRPC runtime used by the
 [Qwen3-TTS NPU-Max fork](https://github.com/Markon101/qwen3-tts.cpp/tree/npu-max-icl-fix).
 The WAV runner, `tools/termux/run.py`, defaults to CPU Whisper and F32

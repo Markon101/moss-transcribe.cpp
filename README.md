@@ -69,10 +69,18 @@ Full methodology and the reproducible harness are in [`benchmarks/BENCHMARK.md`]
 
 ---
 
+## Standalone CPU on Termux
+
+Follow the [CPU build and benchmark guide](docs/ANDROID_CPU_AUDIT.md#reproduction-and-controls)
+for offline WAV inference on arm64 Android. It uses the vendored ggml,
+an explicit CPU backend and a separate build directory. The native phone
+measurements there are independent of the upstream x86 comparisons.
+
 ## Snapdragon NPU on Termux
 
 The optional v79 build runs eligible MOSS operations on Hexagon through
-ggml/FastRPC. The WAV runner defaults to CPU Whisper. The live launcher
+ggml/FastRPC. The WAV runner defaults to CPU Whisper with eligible adaptor and decoder
+work on HTP0. The live launcher
 uses HTP scheduling for Whisper and the decoder, with the vocabulary
 projection on CPU. [Build and run guide](docs/TERMUX_HTP.md) ·
 [Backend design](docs/HTP_BACKEND.md) · [Validation record](docs/HTP_VALIDATION.md)
@@ -151,12 +159,12 @@ Android 17). Capture remains subject to Android's microphone policy.
 Clone with submodules (ggml is vendored at `third_party/ggml`):
 
 ```sh
-git clone --recursive https://github.com/mudler/moss-transcribe.cpp
+git clone --recursive --branch termux-htp https://github.com/Markon101/moss-transcribe.cpp
 cd moss-transcribe.cpp
 cmake -B build -DMT_BUILD_TESTS=ON && cmake --build build -j
 ```
 
-Use `-DGGML_NATIVE=OFF` for portable or CI builds. For the shared library (LocalAI / dlopen), build with `-DMT_SHARED=ON`.
+Use `-DGGML_NATIVE=OFF` to skip ggml host tuning. Compiler defaults and explicit architecture flags still apply. For the shared library (LocalAI / dlopen), build with `-DMT_SHARED=ON`.
 
 ### CMake options
 

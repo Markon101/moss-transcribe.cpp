@@ -3,6 +3,7 @@
 | Task | Where to start |
 | --- | --- |
 | Choose quality and performance goals | [Project constitution](../CONSTITUTION.md) |
+| Build standalone Android CPU and reproduce constrained runs | [CPU audit and commands](ANDROID_CPU_AUDIT.md#reproduction-and-controls) |
 | Install, transcribe and resume link batches | [Termux and Snapdragon guide](TERMUX_HTP.md) and the [main README](../README.md) |
 | Find source and validation conventions | [Agent and contributor guide](../AGENTS.md) |
 | Follow tensor placement, encoder fusion, decoder packing and cache ownership | [HTP backend implementation](HTP_BACKEND.md) |
