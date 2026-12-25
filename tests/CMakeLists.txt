@@ -43,6 +43,7 @@ mt_add_test(test_embed_lookup)
 
 # M6: subtitle + diarization export -- model-INDEPENDENT (no LABELS "model").
 mt_add_test(test_transcript_parser)
+mt_add_test(test_untagged_replay)
 mt_add_test(test_subtitle_postprocess)
 mt_add_test(test_subtitle_export)
 
