@@ -2,6 +2,11 @@
 
 | Task | Where to start |
 | --- | --- |
+| Test names, medication spellings, projection deltas and stereo steering | [Terminology trials](TERMINOLOGY_TRIALS.md) |
+| Compare ASR models, formats and evaluation controls | [ASR survey and offline scoring](ASR_SURVEY.md) |
+| Reproduce the CC0 phone pilot and two-channel simulation | [English ASR pilot](ASR_PILOT.md) |
+| Check S25 stereo, motion sensors and Android permissions | [S25 sensor probes](S25_SENSORS.md) |
+| Evaluate terminology hints, routing and model combinations | [Dictation experiments](DICTATION_EXPERIMENTS.md) |
 | Choose quality and performance goals | [Project constitution](../CONSTITUTION.md) |
 | Build standalone Android CPU and reproduce constrained runs | [CPU audit and commands](ANDROID_CPU_AUDIT.md#reproduction-and-controls) |
 | Inspect sustained CPU and HTP temperatures and frequency limits | [S25 Ultra thermal replay](S25_THERMALS.md) |
